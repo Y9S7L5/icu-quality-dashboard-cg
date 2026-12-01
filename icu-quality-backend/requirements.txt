@@ -3,6 +3,7 @@ uvicorn
 # openai>=1.0: 代码使用 OpenAI() 客户端与 chat.completions（1.x+ API），0.x 会 ImportError
 openai>=1.0
 pymongo
+pymysql
 python-dotenv
 # 时区数据兜底：目标机若为最小化安装（无 /usr/share/zoneinfo），zoneinfo 仍可用
 tzdata

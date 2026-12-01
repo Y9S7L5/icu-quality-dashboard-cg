@@ -526,6 +526,7 @@ function buildColumnsBase(code, part, opts = {}) {
     return [
       COL_PATIENT_ID,
       COL_NAME,
+      { header: '手术日期',    get: (p) => fmtText(p.surgery_date || '/') },
       { header: '转入类型',    get: (p) => fmtText(p.admissionType || p.bed_no || '/') },
       { header: '转入计划',    get: (p) => fmtText(p.admissionPlan || p.admission_source || '/') },
       { header: '手术名称',    get: (p) => fmtText(p.operation_name || p.dept || '/') },

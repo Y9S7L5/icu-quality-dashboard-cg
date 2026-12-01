@@ -5095,99 +5095,181 @@ def _first_operation_name(patient: dict) -> str:
     return operations[0].get("name", "") or ""
 
 
-def get_icu14_data(dept_codes: list, start_date: str, end_date: str) -> dict:
-    """
-    分母：同期转入ICU的手术患者，admissionType 同时包含“手术”和“转入”。
-    分子：分母患者中 admissionPlan == “非计划转入”。
-    空值/缺失/其他 admissionPlan 默认不计入分子。
-    """
+# ---- ICU-14 分母数据源：手麻视图 infi_anes.重症（MySQL 5.7 协议，只读）----
+# 连接参数 .env 可覆盖（ANES_DB_*），默认即院内手麻只读账号。
+# 铁律：本模块对手麻库仅执行 SELECT，严禁任何增删改。
+
+def _get_anes_conn():
+    import pymysql  # 惰性导入：无驱动时不影响其他指标
+
+    global _anes_conn_cache
+    if _anes_conn_cache is not None:
+        try:
+            _anes_conn_cache.ping(reconnect=True)
+            return _anes_conn_cache
+        except Exception:
+            _anes_conn_cache = None
+    _anes_conn_cache = pymysql.connect(
+        host=_env("ANES_DB_HOST", "10.35.4.121"),
+        port=int(_env("ANES_DB_PORT", "2881")),
+        user=_env("ANES_DB_USER", "icu"),
+        password=_env("ANES_DB_PASSWORD", ""),
+        database=_env("ANES_DB_NAME", "infi_anes"),
+        charset="utf8mb4",
+        connect_timeout=8,
+        read_timeout=60,
+        autocommit=True,
+    )
+    return _anes_conn_cache
+
+
+_anes_conn_cache = None
+
+
+def fetch_anes_surgeries(start_date: str, end_date: str) -> list:
+    """手麻视图「重症」按手术日期（北京墙钟）取统计期内的手术行。
+
+    返回 [{"name", "mrn", "op_date"}]，op_date 为北京 naive datetime。
+    仅 SELECT。start_date/end_date 为北京日期串 YYYY-MM-DD（含端点）。"""
     from datetime import datetime as dt
 
-    start_dt = utc_day_start(start_date)
-    end_dt = utc_day_start(end_date)
-    end_dt_wide = utc_day_end_wide(end_date)
+    lo = dt.fromisoformat(start_date)
+    hi = dt.fromisoformat(end_date) + timedelta(days=1)  # 含结束日整天
+    conn = _get_anes_conn()
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT `患者姓名`, `住院号`, `手术日期` FROM `重症` "
+            "WHERE `手术日期` >= %s AND `手术日期` < %s",
+            (lo, hi),
+        )
+        rows = cur.fetchall()
+    return [
+        {"name": r[0] or "", "mrn": str(r[1] or "").strip(), "op_date": r[2]}
+        for r in rows if r[1]
+    ]
 
+
+def get_icu14_data(dept_codes: list, start_date: str, end_date: str) -> dict:
+    """
+    ICU-14 非计划转入ICU率（2026-12 口径：分母改自手麻视图）。
+
+    分母 = 手麻视图「重症」中手术日期（北京墙钟）落在统计期的手术行，
+           且手术时间早于该患者 ICU 入科时间（手术→术后转入 ICU）；
+           手术落在任一次在科区间 [icuAdmissionTime, icuDischargeTime] 内
+           或晚于全部入科时间的行剔除（在科期间手术不算「转入」）。
+           patient 无对应 ICU 记录的行直接剔除（无法验证手术与入科先后）。
+    分子 = 分母行中「归属 ICU 记录」admissionPlan == "非计划转入"。
+           归属记录 = 手术时间之后最近的一次入科（先用在科区间排除区间内手术）。
+    空值/缺失/其他 admissionPlan 不计入分子。
+
+    时间帧：手术日期=北京墙钟；Mongo icuAdmissionTime=真 UTC，
+    比较前 to_bj_naive 统一到北京帧（不换算会把「上午手术、下午入科」误判成入科后手术）。
+    """
     result = {
         "den_count": 0,
         "num_count": 0,
         "value": 0.0,
         "den_patients": [],
         "num_patients": [],
+        # False = 手麻库不可达/查询失败，0 不可信：预聚合跳过写入、明细拒绝产出
+        "data_available": True,
     }
 
+    try:
+        surgeries = fetch_anes_surgeries(start_date, end_date)
+    except Exception as e:
+        logger.warning("ICU-14: 手麻视图查询失败 — %s: %s", type(e).__name__, e)
+        result["data_available"] = False
+        return result
+
+    if not surgeries:
+        return result
+
+    # 视图行 → Mongo ICU 记录（mrn 精确匹配；hisPid 是另一套编号不可用）
+    mrns = sorted({s["mrn"] for s in surgeries})
+    stay_by_mrn = {}
     for db_name, db in iter_bed_dbs():
         try:
-            query = {
-                "deptCode": {"$in": dept_codes},
-                "status": {"$ne": "invalid"},
-                "icuAdmissionTime": {"$gte": start_dt, "$lte": end_dt_wide},
-                "$and": [
-                    {"admissionType": {"$regex": "手术"}},
-                    {"admissionType": {"$regex": "转入"}},
-                ],
-            }
-            projection = {
-                "_id": 1,
-                "hisPid": 1,
-                "mrn": 1,
-                "name": 1,
-                "deptCode": 1,
-                "icuAdmissionTime": 1,
-                "admissionType": 1,
-                "admissionPlan": 1,
-                "patientOperations.name": 1,
-            }
-
-            patients = list(
-                db.patient.find(query, projection)
-                .sort("icuAdmissionTime", 1)
-                .max_time_ms(15000)
-                .limit(200000)
-            )
-            if not patients:
-                continue
-
-            den_patients = []
-            num_patients = []
-            seen = set()
-            for patient in patients:
-                pid = str(patient.get("_id"))
-                if pid in seen:
-                    continue
-                seen.add(pid)
-
-                item = {
-                    "pid": pid,
-                    "mrn": patient.get("mrn", "") or patient.get("hisPid", ""),
-                    "patient_id": patient.get("mrn", "") or patient.get("hisPid", "") or pid[-8:],
-                    "name": patient.get("name", ""),
-                    "dept_code": patient.get("deptCode", ""),
-                    "icuAdmissionTime": patient.get("icuAdmissionTime"),
-                    "admissionType": patient.get("admissionType", "") or "",
-                    "admissionPlan": patient.get("admissionPlan", "") or "",
-                    "operation_name": _first_operation_name(patient),
-                }
-                den_patients.append(item)
-                if item["admissionPlan"] == "非计划转入":
-                    num_patients.append(item)
-
-            den_count = len(den_patients)
-            num_count = len(num_patients)
-            result.update({
-                "den_count": den_count,
-                "num_count": num_count,
-                "value": round(num_count / den_count * 100, 1) if den_count > 0 else 0.0,
-                "den_patients": den_patients,
-                "num_patients": num_patients,
-            })
+            docs = list(db.patient.find(
+                {"mrn": {"$in": mrns}, "deptCode": {"$in": dept_codes},
+                 "status": {"$ne": "invalid"}},
+                {"mrn": 1, "name": 1, "deptCode": 1, "icuAdmissionTime": 1,
+                 "icuDischargeTime": 1, "admissionType": 1, "admissionPlan": 1,
+                 "patientOperations.name": 1},
+            ).max_time_ms(15000).limit(200000))
+            for doc in docs:
+                mrn = str(doc.get("mrn") or "").strip()
+                if mrn:
+                    stay_by_mrn.setdefault(mrn, []).append(doc)
             break
-
         except Exception as e:
-            print(f"[ICU-14] Error in db {db_name}: {e}")
-            import traceback
-            traceback.print_exc()
+            logger.warning("ICU-14: patient 查询失败 %s — %s: %s",
+                           db_name, type(e).__name__, e)
             continue
 
+    den_patients, num_patients = [], []
+    for s in surgeries:
+        t = s["op_date"]  # 北京 naive
+        stays = stay_by_mrn.get(s["mrn"], [])
+        if not stays:
+            continue  # patient 无此人 → 无法验证手术/入科先后 → 不入分母
+
+        item = {
+            "pid": "",
+            "mrn": s["mrn"],
+            "patient_id": s["mrn"],
+            "name": s["name"],
+            "dept_code": "",
+            "icuAdmissionTime": None,
+            "icuDischargeTime": None,
+            "admissionType": "",
+            "admissionPlan": "",
+            "operation_name": "",
+            "surgery_date": t,
+        }
+
+        # 北京帧区间：未出科 D=None → 开区间 [A, +∞)，在科期间手术同样剔除
+        intervals = []
+        for doc in stays:
+            a = to_bj_naive(doc.get("icuAdmissionTime"))
+            d = to_bj_naive(doc.get("icuDischargeTime"))
+            if a is not None:
+                intervals.append((a, d, doc))
+
+        # 规则1：手术在任一次在科区间内 = 入科之后/在科期间 → 不算「转入」
+        in_stay = any(a <= t and (d is None or t <= d) for a, d, _ in intervals)
+        if in_stay:
+            continue
+
+        # 规则2：归属 = 手术时间之后最近的一次入科（用区间已排除在科手术）
+        later = [(a, doc) for a, _, doc in intervals if a > t]
+        if not later:
+            continue  # 手术晚于全部入科 → 不算
+        a, stay = min(later, key=lambda x: x[0])
+        item.update({
+            "pid": str(stay.get("_id", "")),
+            "name": stay.get("name") or item["name"],
+            "dept_code": stay.get("deptCode", ""),
+            "icuAdmissionTime": stay.get("icuAdmissionTime"),
+            "icuDischargeTime": stay.get("icuDischargeTime"),
+            "admissionType": stay.get("admissionType", "") or "",
+            "admissionPlan": stay.get("admissionPlan", "") or "",
+            "operation_name": _first_operation_name(stay),
+        })
+
+        den_patients.append(item)
+        if item["admissionPlan"] == "非计划转入":
+            num_patients.append(item)
+
+    den_count = len(den_patients)
+    num_count = len(num_patients)
+    result.update({
+        "den_count": den_count,
+        "num_count": num_count,
+        "value": round(num_count / den_count * 100, 1) if den_count > 0 else 0.0,
+        "den_patients": den_patients,
+        "num_patients": num_patients,
+    })
     return result
 
 

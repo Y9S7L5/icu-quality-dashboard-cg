@@ -245,7 +245,7 @@ def _cache_clear():
 
 DETAIL_CACHE_COLLECTION = "icu_indicator_detail_cache"
 # 缓存版本号：修改口径时 +1，旧条目自然失效
-CACHE_VERSION = 42  # ICU-11 明细补「APACHEⅡ评分」列——分数紧跟评分时间、预计死亡率
+CACHE_VERSION = 44  # ICU-14 分母剔除 patient 无对应记录的手术行（无ICU记录不入分母）
                     #      随其后（行数据补 apache_total）；死亡按出科时间归属统计期
                     #      （11 月死亡不算入 10 月，SMR 分子/上报表 37/38 同步）；
                     #      旧明细无新字段且分子行集变化，作废重算
@@ -1981,17 +1981,24 @@ def query_detail(code: str, period: str, part: str, icu_unit: str = "all", end_d
     # ---- ICU-14：非计划转入ICU率明细 ----
     if code == "ICU-14":
         data = get_icu14_data(dept_codes, start_date, end_date)
+        if not data.get("data_available", True):
+            # 环境性失败：拒绝产出空明细（空列表会被明细缓存固化）
+            raise HTTPException(
+                status_code=503,
+                detail="ICU-14 取数失败：手麻视图查询异常，本次结果不可用，请稍后重试",
+            )
         src = data.get("num_patients" if part == "numerator" else "den_patients", [])
         items = []
         for p in src:
             icu_admit = p.get("icuAdmissionTime")
+            op_date = p.get("surgery_date")
             basis = (
-                "转入类型含“手术”和“转入”；转入计划=“非计划转入”"
+                "手术日期早于转入ICU时间；转入计划=“非计划转入”"
                 if part == "numerator"
-                else "转入类型含“手术”和“转入”"
+                else "手术日期落在统计期且早于转入ICU时间"
             )
             items.append({
-                "detail_id": p.get("pid", ""),
+                "detail_id": p.get("pid", "") or p.get("mrn", ""),
                 "patient_id": p.get("patient_id", p.get("mrn", "")),
                 "name": p.get("name", ""),
                 "gender": "", "age": "",
@@ -2004,6 +2011,7 @@ def query_detail(code: str, period: str, part: str, icu_unit: str = "all", end_d
                 "admissionPlan": p.get("admissionPlan", ""),
                 "operation_name": p.get("operation_name", ""),
                 "icuAdmissionTime": fmt_bj(icu_admit),
+                "surgery_date": op_date.strftime("%Y-%m-%d %H:%M") if op_date else "",
                 "basis": basis,
                 "value": 1,
             })

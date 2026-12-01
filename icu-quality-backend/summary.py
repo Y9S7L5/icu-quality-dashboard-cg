@@ -608,8 +608,13 @@ def _compute_icu13(dept_codes, start, end):
 
 
 def _compute_icu14(dept_codes, start, end):
-    """ICU-14: 非计划转入ICU率"""
+    """ICU-14: 非计划转入ICU率（分母=手麻视图手术行）"""
     d = get_icu14_data(dept_codes, start, end)
+    # 环境性失败（手麻库不可达）：拒绝按 0 落库。
+    # rebuild_summary 见 data_available=False 跳过写入、保留旧值并计入 skipped
+    if not d.get("data_available", True):
+        return {"num": 0, "den": 0, "val": 0.0, "val_type": "percent",
+                "data_available": False}
     num = d["num_count"]
     den = d["den_count"]
     val = round(num / den * 100, 1) if den > 0 else 0.0
