@@ -245,7 +245,7 @@ def _cache_clear():
 
 DETAIL_CACHE_COLLECTION = "icu_indicator_detail_cache"
 # 缓存版本号：修改口径时 +1，旧条目自然失效
-CACHE_VERSION = 44  # ICU-14 分母剔除 patient 无对应记录的手术行（无ICU记录不入分母）
+CACHE_VERSION = 45  # ICU-07 补基础预防关键词（宣教/踝泵/抬高患肢等）+ 机械预防补列
                     #      随其后（行数据补 apache_total）；死亡按出科时间归属统计期
                     #      （11 月死亡不算入 10 月，SMR 分子/上报表 37/38 同步）；
                     #      旧明细无新字段且分子行集变化，作废重算
@@ -2265,10 +2265,12 @@ def query_detail(code: str, period: str, part: str, icu_unit: str = "all", end_d
             items = []
             for s in data.get("num_stays", []):
                 orders = s.get("matched_orders", [])
-                # 医嘱示例：药物+物理的患者两类各留一条代表，避免高频药物独占示例
-                _sd, _sm = s.get("sample_drug", ""), s.get("sample_mech", "")
-                if _sd and _sm:
-                    _ex = f"{_sd[:50]} | {_sm[:50]}"
+                # 医嘱示例：各类各留一条代表（药物/物理/基础），避免高频药物独占示例
+                _sd, _sm, _sb = (s.get("sample_drug", ""), s.get("sample_mech", ""),
+                                 s.get("sample_basic", ""))
+                _smp = [x[:50] for x in (_sd, _sm, _sb) if x]
+                if len(_smp) >= 2:
+                    _ex = " | ".join(_smp)
                 else:
                     _ex = orders[0][:60] if orders else ""
                 _dis = s.get("icuDischargeTime")
@@ -3495,7 +3497,8 @@ def indicator_detail(code: str, period: str, part: str, icu_unit: str = "all", e
             else f"分母：来自 drugExe 抗菌药执行记录，经三层判定（A感染信号→B围术期→C短疗程→AI灰区）确认治疗目的，已剔除预防性用药")
     elif code == "ICU-07":
         source_desc = ("分子：来自 DataCenter.VI_ICU_ZYYZ，本次住院期间（含入科当月、不只统计月内）"
-                       "已执行的药物预防（肝素等抗凝药）或物理预防（气压治疗、运动功能训练等）医嘱"
+                       "已执行的药物预防（肝素等抗凝药）、物理预防（气压治疗、弹力袜、运动功能训练等）"
+                       "或基础预防（踝泵运动、抬高患肢、VTE预防宣教等）医嘱"
                        "（按分母队列 mrn 反查 pid，不经 ZYBR 科室过滤；剔除检验假匹配、"
                        "封管/有创压管路维护、血液净化管路抗凝）" if part == "numerator"
             else "分母：来自 patient 表，统计期内在科记录（deptCode 属本科室、排除 invalid、入出科时间与统计期有交集）。"

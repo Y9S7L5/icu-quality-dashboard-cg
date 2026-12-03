@@ -177,8 +177,16 @@ def compute_report_values(period: str, icu_unit: str = "all") -> dict:
         dvt_carry = sum(1 for s in ns
                         if _is_carry_in(s.get("icuAdmissionTime"), start_dt))
         vals["23.1"], vals["23.2"] = dvt_carry, len(ns) - dvt_carry
-        vals["24"] = sum(1 for s in ns if s.get("measure") == "药物预防")
-        vals["25"] = sum(1 for s in ns if s.get("measure") == "物理预防")
+        # 条目29/30「仅药物/仅机械」按药物↔机械互斥轴判定（kinds 字段）：
+        # 有药物无物理 / 有物理无药物。基础预防（宣教/饮食等常规护理）不参与
+        # 上报表三分类——否则带基础预防的患者会掉出「仅机械」计数。
+        # （历史口径 measure=="物理预防" 在三类组合下已不再等价，故改用 kinds）
+        vals["24"] = sum(1 for s in ns
+                         if "drug" in (s.get("kinds") or [])
+                         and "mech" not in (s.get("kinds") or []))
+        vals["25"] = sum(1 for s in ns
+                         if "mech" in (s.get("kinds") or [])
+                         and "drug" not in (s.get("kinds") or []))
         drug = {x.get("mrn") for x in dvt.get("drug_patients") or []}
         mech = {x.get("mrn") for x in dvt.get("mech_patients") or []}
         filt = {x.get("mrn") for x in dvt.get("filter_patients") or []}

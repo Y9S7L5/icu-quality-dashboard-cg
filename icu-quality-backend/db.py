@@ -2128,6 +2128,20 @@ MECH_DVT_KEYWORDS = [
     "足底静脉泵", "足底泵", "VFP", "足底脉冲",
     "气压治疗",   # 本院收费项「气压治疗费 单肢 bid」= 间歇充气加压(IPC)，不加会漏掉绝大多数物理预防
     "运动功能训练",  # 院方口径 2026-10：早期运动训练属 DVT 物理预防（含「运动功能训练-每增加10分钟」加收项）
+    "抗血栓弹力袜", "间歇充气加压泵治疗",  # 2026-12 显式补列（已被「弹力袜」「间歇充气加压」子串覆盖，列全便于对账）
+]
+
+# 基础预防关键词（2026-12 院方口径：VTE 基础预防护理医嘱）
+# 只收明确 VTE 语境的词，不做语义外延；「下床活动」不单列——会误中「禁止下床活动」
+BASIC_DVT_KEYWORDS = [
+    "床旁放置高危标识", "VTE高危标识", "血栓高危标识",
+    "绝对卧床",
+    "早期下床",   # 含「早期下床活动」
+    "抬高患肢", "太高患肢", "患肢抬高", "抬高下肢",  # 「太高患肢」=医嘱错别字兜底
+    "低盐低脂饮食", "低脂低盐饮食",   # 词序变体
+    "踝泵运动", "踝泵",
+    "避免下肢静脉穿刺输液", "避免下肢静脉穿刺", "避免下肢输液",
+    "VTE预防宣教", "VTE预防知识宣教", "VTE宣教", "血栓预防宣教",
 ]
 
 # 检验项目假匹配：关键词"肝素"会命中「肝素结合蛋白（HBP）/降钙素原（PCT）二联检」，
@@ -2152,9 +2166,10 @@ def _dvt_patterns():
     global _DVT_RES
     if _DVT_RES is None:
         _DVT_RES = {
-            "all": re.compile(_keyword_regex(DRUG_DVT_KEYWORDS + MECH_DVT_KEYWORDS + FILTER_KEYWORDS), re.I),
+            "all": re.compile(_keyword_regex(DRUG_DVT_KEYWORDS + MECH_DVT_KEYWORDS + BASIC_DVT_KEYWORDS + FILTER_KEYWORDS), re.I),
             "drug": re.compile(_keyword_regex(DRUG_DVT_KEYWORDS), re.I),
             "mech": re.compile(_keyword_regex(MECH_DVT_KEYWORDS), re.I),
+            "basic": re.compile(_keyword_regex(BASIC_DVT_KEYWORDS), re.I),
             "filter": re.compile(_keyword_regex(FILTER_KEYWORDS), re.I),
             "flush": re.compile(_keyword_regex(FLUSH_EXCLUDE_KEYWORDS), re.I),
             "lab": re.compile(DVT_LAB_FALSE_MATCH_PATTERN, re.I),
@@ -2170,7 +2185,8 @@ def classify_dvt_order(order_name: str, exe_method=None, exe_code=None) -> str:
     """
     判断 VI_ICU_ZYYZ 的一条医嘱是否为 DVT 预防措施。
 
-    返回: "drug"（药物预防） / "mech"（物理预防） / "filter"（滤器，不计分子） / ""（不是）
+    返回: "drug"（药物预防） / "mech"（物理预防） / "basic"（基础预防） /
+          "filter"（滤器，不计分子） / ""（不是）
 
     剔除三类假阳性：
       1. 检验项目 —— 关键词"肝素"会命中「肝素结合蛋白（HBP）/降钙素原（PCT）二联检」
@@ -2187,8 +2203,9 @@ def classify_dvt_order(order_name: str, exe_method=None, exe_code=None) -> str:
 
     hit_drug = bool(rx["drug"].search(order_name))
     hit_mech = bool(rx["mech"].search(order_name))
+    hit_basic = bool(rx["basic"].search(order_name))
     hit_filter = bool(rx["filter"].search(order_name))
-    if not (hit_drug or hit_mech or hit_filter):
+    if not (hit_drug or hit_mech or hit_basic or hit_filter):
         return ""
 
     if hit_drug:
@@ -2200,12 +2217,12 @@ def classify_dvt_order(order_name: str, exe_method=None, exe_code=None) -> str:
             if rx["bad_exe"].search(exe) or code in NON_PROPHYLAXIS_EXE_CODES:
                 hit_drug = False
 
-    if hit_drug and hit_mech:
-        return "drug"
     if hit_drug:
         return "drug"
     if hit_mech:
         return "mech"
+    if hit_basic:
+        return "basic"
     if hit_filter:
         return "filter"
     return ""
@@ -2226,8 +2243,9 @@ def get_dvt_prevention_patients(dept_codes: list, start_date: str, end_date: str
     分子判定从分母每条在科记录出发：该次住院窗口 [入科, 出科∧月末] 内
     有药物/物理预防医嘱即计入——「原有患者」上个月入科时下的医嘱同样命中
     （#fix 原有患者满足分子却漏计）。
-    药物预防 = 肝素等抗凝药医嘱；物理预防 = 气压治疗、运动功能训练等
-    （院方口径 2026-10，明细 measure 展示「药物预防/物理预防/药物+物理」）。
+    药物预防 = 肝素等抗凝药医嘱；物理预防 = 气压治疗、弹力袜、运动功能训练等；
+    基础预防 = 踝泵运动、抬高患肢、VTE预防宣教等护理医嘱（院方口径 2026-12）。
+    明细 measure 展示三类组合（药物预防/物理预防/基础预防/药物+物理/…）。
 
     返回:
         drug_patients / mech_patients / filter_patients —— 按人归类的明细列表（审计用）
@@ -2243,7 +2261,9 @@ def get_dvt_prevention_patients(dept_codes: list, start_date: str, end_date: str
 
     result = {
         "drug_pids": set(), "mech_pids": set(), "filter_pids": set(),
+        "basic_pids": set(),
         "drug_patients": [], "mech_patients": [], "filter_patients": [],
+        "basic_patients": [],
         "all_count": 0, "all_stay_count": 0, "num_stays": [],
         # False = 环境性失败（DataCenter 不可达/映射失败），all_count 的 0 不可信。
         # 预聚合侧见此标记跳过写入保留旧值；明细侧拒绝产出空列表。
@@ -2297,7 +2317,7 @@ def get_dvt_prevention_patients(dept_codes: list, start_date: str, end_date: str
 
         # Step 4: 分类（剔检验假匹配 / 名称封管 / 给药途径为管路维护或血液净化）
         # 每条医嘱保留 (名称, 开立时间) 供按次住院窗口匹配
-        drug_by_pid, mech_by_pid, filter_by_pid = {}, {}, {}
+        drug_by_pid, mech_by_pid, filter_by_pid, basic_by_pid = {}, {}, {}, {}
         for o in orders:
             pid = o.get("pid", "")
             name = o.get("orderName", "")
@@ -2314,11 +2334,14 @@ def get_dvt_prevention_patients(dept_codes: list, start_date: str, end_date: str
                 drug_by_pid.setdefault(pid, []).append(entry)
             elif kind == "mech":
                 mech_by_pid.setdefault(pid, []).append(entry)
+            elif kind == "basic":
+                basic_by_pid.setdefault(pid, []).append(entry)
             elif kind == "filter":
                 filter_by_pid.setdefault(pid, []).append(entry)
 
         result["drug_pids"] = set(drug_by_pid)
         result["mech_pids"] = set(mech_by_pid)
+        result["basic_pids"] = set(basic_by_pid)
         result["filter_pids"] = set(filter_by_pid)
 
         def build_list(by_pid):
@@ -2343,12 +2366,14 @@ def get_dvt_prevention_patients(dept_codes: list, start_date: str, end_date: str
 
         result["drug_patients"] = build_list(drug_by_pid)
         result["mech_patients"] = build_list(mech_by_pid)
+        result["basic_patients"] = build_list(basic_by_pid)
         result["filter_patients"] = build_list(filter_by_pid)
 
         # Step 5: 分子 —— 从分母每条在科记录出发，该次住院窗口内
-        # 有药物/物理预防医嘱即计入（人次口径，一行一在科记录）
+        # 有药物/物理/基础预防医嘱即计入（人次口径，一行一在科记录）
         orders_by_mrn = defaultdict(list)   # mrn → [(name, time, kind)]
-        for src, kind in ((drug_by_pid, "drug"), (mech_by_pid, "mech")):
+        for src, kind in ((drug_by_pid, "drug"), (mech_by_pid, "mech"),
+                          (basic_by_pid, "basic")):
             for _pid, entries in src.items():
                 _mrn = zybr_by_pid.get(_pid, {}).get("mrn")
                 if _mrn:
@@ -2360,21 +2385,29 @@ def get_dvt_prevention_patients(dept_codes: list, start_date: str, end_date: str
             w = _stay_window(s, end_of_day)
             if not w:
                 continue
-            in_drug = in_mech = False
-            drug_names, mech_names = [], []
+            in_drug = in_mech = in_basic = False
+            drug_names, mech_names, basic_names = [], [], []
             for name, t, kind in orders_by_mrn.get(mrn, []):
                 if isinstance(t, dt) and (t < w[0] or t > w[1]):
                     continue  # 医嘱不在该次住院窗口内（属于另一次入科）
                 if kind == "drug":
                     in_drug = True
                     drug_names.append(name)
-                else:
+                elif kind == "mech":
                     in_mech = True
                     mech_names.append(name)
-            if not (drug_names or mech_names):
+                else:
+                    in_basic = True
+                    basic_names.append(name)
+            if not (drug_names or mech_names or basic_names):
                 continue
-            # 示例两类都露出：药物≤3 + 物理≤3（#fix 药物+物理的患者示例被高频药物挤满）
-            matched = drug_names[:3] + mech_names[:3]
+            # 示例各来向都露出：药物≤3 + 物理≤3 + 基础≤3（#fix 药物+物理的患者示例被高频药物挤满）
+            matched = drug_names[:3] + mech_names[:3] + basic_names[:3]
+            # measure 组合词：单类=「X预防」，多类=短名用+连接（药物+物理+基础）
+            _parts = ([p for p, ok in (("药物", in_drug), ("物理", in_mech),
+                                       ("基础", in_basic)) if ok])
+            measure = (_parts[0] + "预防" if len(_parts) == 1
+                       else "+".join(_parts))
             num_stays.append({
                 "patient_id": mrn or s.get("hisPid"),
                 # stay_id = SmartCare patient._id，与分母明细同一主键，
@@ -2386,13 +2419,15 @@ def get_dvt_prevention_patients(dept_codes: list, start_date: str, end_date: str
                 "deptCode": s.get("deptCode", ""),
                 "icuAdmissionTime": s.get("icuAdmissionTime"),
                 "icuDischargeTime": s.get("icuDischargeTime"),
-                "measure": ("药物+物理" if in_drug and in_mech
-                            else "药物预防" if in_drug else "物理预防"),
-                "order_count": len(drug_names) + len(mech_names),
+                "measure": measure,
+                "kinds": [k for k, ok in (("drug", in_drug), ("mech", in_mech),
+                                          ("basic", in_basic)) if ok],
+                "order_count": len(drug_names) + len(mech_names) + len(basic_names),
                 "matched_orders": matched,
-                # 页面「医嘱示例」列只取一条时，两类各留一条代表（药物+物理可拼接展示）
+                # 页面「医嘱示例」列只取一条时，各类各留一条代表（组合可拼接展示）
                 "sample_drug": drug_names[0] if drug_names else "",
                 "sample_mech": mech_names[0] if mech_names else "",
+                "sample_basic": basic_names[0] if basic_names else "",
             })
         # 人次口径：不按 mrn 去重，行数 == all_count
         result["num_stays"] = num_stays

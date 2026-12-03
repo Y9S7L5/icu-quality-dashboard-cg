@@ -76,7 +76,8 @@ assert len(num_stays) == num_pat, \
 # ============================================================
 dc = get_datacenter_db()
 # 历次修复新增的物理预防关键词（修复前词表不含它们，对账基准须同样排除）
-ADDED_MECH_KEYWORDS = ["气压治疗", "运动功能训练"]
+# 2026-12 补列抗血栓弹力袜/间歇充气加压泵治疗（已由「弹力袜」「间歇充气加压」子串覆盖，不影响对账）
+ADDED_MECH_KEYWORDS = ["气压治疗", "运动功能训练", "抗血栓弹力袜", "间歇充气加压泵治疗"]
 # 修复前的物理预防关键词表
 OLD_MECH_KEYWORDS = [k for k in MECH_DVT_KEYWORDS if k not in ADDED_MECH_KEYWORDS]
 
