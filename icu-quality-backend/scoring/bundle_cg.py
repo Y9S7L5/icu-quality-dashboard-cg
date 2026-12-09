@@ -1,40 +1,44 @@
 # -*- coding: utf-8 -*-
 """
-ICU-05 cg 变体简化口径（2026-10 新口径）。
+ICU-05 cg 变体口径（2026-12 诊断时间锚点重做）。
 
 仅当 BUNDLE_HOSPITAL_VARIANT == "cg" 时启用（db.get_bundle_data_v2 顶部短路），
 default 变体完全不经过本模块。
 
 分母（按月 M，人次口径）:
-  - 该月在科时间重叠的 ICU 患者（同 get_icu_denominator_stays 圈定方式）
-  - 第一关：patient.clinicalDiagnosis 含 CG_SHOCK_DIAG_KEYWORDS
-    （脓毒性休克 / 感染性休克）
-  - 第二关（按月归属）：
-    - 有 diagnosisHistoryList → 诊断列表中有 diagnosis 命中关键词且 time
-      落在月 M 的条目（最早命中），无月内命中不入组
-    - 无 diagnosisHistoryList（诊断未变化的患者）→ 按 icuAdmissionTime
-      归属月份，入科时间在月 M 才入组，命中时间记为入科时间
+  - 主路径：patient.diagnosisHistoryList[].diagnosis 含 CG_SHOCK_DIAG_KEYWORDS
+    （脓毒性休克 / 感染性休克）→ 取最早一条的 time（列表升序语义），该时间
+    落在月 M 才入组（月归属 = 最早诊断时间所在月，不再要求在科重叠月内命中）
+  - 兜底：诊断列表无命中但 clinicalDiagnosis 命中 → 按 icuAdmissionTime 归月
   - 无任何临床门控（不要求器官障碍 / 感染证据 / Sepsis-3 休克确认）
 
-分子窗口 = 在科期间 [icuAdmissionTime, icuDischargeTime]（未出科用当前
-时间兜底）——不限入科后 1/3/6 小时，做过即可；1h/3h/6h 判定口径一致
+T0 = 最早诊断命中时间（兜底 = 入科时间），检验/用药全部相对 T0 判窗。
 
-分子（四项全满足，无顺序要求）:
-  1. 血气:   VI_ICU_ZYYZ orderName 含 "ICU血气" ≥1 条
-  2. 痰培养: orderName 含 "细菌培养" ≥1 条
-  3. 血培养: orderName 含 "血培养鉴定" ≥1 条
-  4. 抗生素: drugExe 关键词首条命中（现有逻辑不变）
-  6h 另需: 在科期间 ICU血气 ≥2 条（复查血气）
+分子窗口（2026-12 新口径，三个窗口各自独立判定，不级联包含）:
+  1h = ①检验 ≤1h ②抗生素 ≤1h
+  3h = 检验 ≤3h ∧ 抗生素 ≤3h ∧ 复方氯化钠 ≤3h
+       ∧（乳酸>2 → 3h 内血气 ≥2 次（复查血气））
+  6h = 检验 ≤6h ∧ 抗生素 ≤6h ∧ 去甲肾上腺/间羟胺 ≤6h
+       ∧（乳酸>4 → T0 后 6h 内 bedside param_cvp 非空）
+
+  - 检验：DataCenter VI_ICU_EXAM，name 含 血气|细菌培养|血培养；
+    时间 = collectTime（缺则 recvTime，再缺则 authTime）；只取 T0 之后第一条，
+    其时间判 1/3/6h（≤1h 则 3h/6h 窗自然也满足——嵌套窗口）
+  - 抗生素/复方氯化钠/升压药：SmartCare drugExe.drugList.name 关键词，
+    时间 = startTime（缺则 planStartTime，再缺则 orderTime），取 T0 后第一条
+  - 乳酸：VI_ICU_EXAM_ITEM itemCode=11422，经 reportID 关联回检验时间
+    （回退 authTime）；乳酸>2 触发 3h 复查血气，>4 触发 6h CVP
+  - CVP：bedside code=param_cvp，strVal 非空，time ∈ (T0, T0+6h]
 
 判定为二值（缺证据 = False，无 None 态）；原因码:
-  BLOOD_GAS_MISSING / SPUTUM_CULTURE_MISSING / BLOOD_CULTURE_MISSING /
-  ANTIBIOTIC_MISSING / RECHECK_BGA_MISSING
+  EXAM_MISSING / EXAM_LATE / ANTIBIOTIC_MISSING / AB_LATE /
+  FLUID_MISSING / RECHECK_BGA_MISSING / VASO_MISSING / CVP_MISSING
 """
 from __future__ import annotations
 
 import logging
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Dict, Optional
 
 from config.bundle_rules import CG_ORDER_KEYWORDS, CG_SHOCK_DIAG_KEYWORDS
@@ -56,18 +60,37 @@ NON_ABX_KEYWORDS = ['肝素', '低分子', '华法林', '阿司匹林', '氯吡�
                     '芬太尼', '瑞芬太尼', '右美托咪定', '吗啡', '布洛芬',
                     '对乙酰氨基酚', '皮试', '皮试剂']
 
+# ---- 检验/用药关键词（2026-12 口径；业务代码禁止硬编码）----
+LAB_POOL_KEYWORDS = ("血气", "细菌培养", "血培养")   # VI_ICU_EXAM.name 检验池
+LACTATE_ITEM_CODE = "11422"                          # VI_ICU_EXAM_ITEM 乳酸
+FLUID_KEYWORD = "复方氯化钠"                         # 3h 液体
+VASO_KEYWORDS = ("去甲肾上腺", "间羟胺")             # 6h 升压药
+CVP_BEDSIDE_CODE = "param_cvp"                      # 6h 中心静脉压
+LACTATE_RECHECK_THRESHOLD = 2.0                     # 乳酸>2 → 3h 复查血气
+LACTATE_CVP_THRESHOLD = 4.0                         # 乳酸>4 → 6h 测 CVP
+# 分母在科记录取窗（最早诊断可能早于/晚于本次在科，前后各留 90 天）
+DEN_STAY_LOOKBACK_DAYS = 90
+# 证据抓取上界（窗口最长 6h；留足展示/晚判余量）
+EVIDENCE_LOOKAHEAD_DAYS = 7
+
 # ---- 原因码 ----
-R_BLOOD_GAS = "BLOOD_GAS_MISSING"
-R_SPUTUM = "SPUTUM_CULTURE_MISSING"
-R_BLOOD_CULTURE = "BLOOD_CULTURE_MISSING"
+R_EXAM_MISSING = "EXAM_MISSING"
+R_EXAM_LATE = "EXAM_LATE"
 R_ANTIBIOTIC = "ANTIBIOTIC_MISSING"
+R_AB_LATE = "AB_LATE"
+R_FLUID = "FLUID_MISSING"
 R_RECHECK = "RECHECK_BGA_MISSING"
+R_VASO = "VASO_MISSING"
+R_CVP = "CVP_MISSING"
 
 _BGA_RE = re.compile(CG_ORDER_KEYWORDS["blood_gas"])  # ICU血气
-_SPUTUM_KW = CG_ORDER_KEYWORDS["sputum_culture"]      # 细菌培养
-_BLOOD_CULTURE_KW = CG_ORDER_KEYWORDS["blood_culture"]  # 血培养鉴定
+_LAB_RE = re.compile("|".join(re.escape(k) for k in LAB_POOL_KEYWORDS))
+_ABX_RE = re.compile("|".join(re.escape(k) for k in ABX_KEYWORDS))
+_NON_ABX_RE = re.compile("|".join(re.escape(k) for k in NON_ABX_KEYWORDS))
+_VASO_RE = re.compile("|".join(re.escape(k) for k in VASO_KEYWORDS))
 
 WINDOWS = (1, 3, 6)
+_H = timedelta(hours=1)
 
 
 def _naive_utc(dt):
@@ -79,10 +102,24 @@ def _naive_utc(dt):
     return dt
 
 
-def _in(ts, start, end) -> bool:
-    """start <= ts <= end（均已归一 naive UTC）。ts 无效 → False。"""
-    ts = _naive_utc(ts)
-    return ts is not None and start <= ts <= end
+def _exam_eff(doc: dict):
+    """VI_ICU_EXAM 有效时间：collectTime → recvTime → authTime。
+    返回 (time, field)，无有效时间 → (None, None)。field 供数据源溯源展示。"""
+    for key in ("collectTime", "recvTime", "authTime"):
+        t = _naive_utc(doc.get(key))
+        if t is not None:
+            return t, key
+    return None, None
+
+
+def _drug_start(doc: dict):
+    """drugExe 开始时间：startTime → planStartTime → orderTime。
+    返回 (time, field)，供数据源溯源展示。"""
+    for key in ("startTime", "planStartTime", "orderTime"):
+        t = _naive_utc(doc.get(key))
+        if t is not None:
+            return t, key
+    return None, None
 
 
 # ============================================================
@@ -91,55 +128,46 @@ def _in(ts, start, end) -> bool:
 
 def filter_cg_denominator_stays(stays: list, month_start: datetime,
                                 month_end: datetime) -> list:
-    """按「clinicalDiagnosis 命中 + 按月归属」筛选在科记录。
+    """按「诊断列表最早命中归月」筛选在科记录。
 
-    第一关：clinicalDiagnosis 含 CG_SHOCK_DIAG_KEYWORDS，不命中直接出局。
-    第二关（月归属）：
-      - 有 diagnosisHistoryList → 列表中有关键词命中且 time 在月 M 的条目
-        （取最早），无月内命中不入组（照旧逻辑）
-      - 无 diagnosisHistoryList → 按 icuAdmissionTime 归月（在月 M 内才入组）
+    主路径：diagnosisHistoryList 中含关键词的条目取最早 time，
+    该 time 落在 [month_start, month_end] 才入组（月归属 = 最早诊断月，
+    与在科重叠月无关——查询侧已放宽取窗）。
+    兜底：列表无命中 → clinicalDiagnosis 命中且 icuAdmissionTime 在月内。
 
-    stays: get_icu_denominator_stays 同形状（含 clinicalDiagnosis /
-    diagnosisHistoryList 投影）。返回 enrich 后的行（附加
+    stays: get_icu_denominator_stays 同形状。返回 enrich 后的行（附加
     cg_diag_hit_time / cg_diag_text / cg_diag_path）。
-    在科重叠月份的条件由上游查询保证，这里只判诊断命中与月归属。
     """
     out = []
     for stay in stays or []:
-        clin_text = str(stay.get("clinicalDiagnosis") or "")
-        # 第一关：当前诊断必须命中关键词
-        if not any(kw in clin_text for kw in CG_SHOCK_DIAG_KEYWORDS):
-            continue
-
-        hit_time = None
-        hit_text = None
-        path = None
         hist = stay.get("diagnosisHistoryList") or []
-        if hist:
-            # 有诊断列表 → 旧逻辑：月内命中的最早条目
-            hits = []
-            for d in hist:
-                if not isinstance(d, dict):
-                    continue
-                t = _naive_utc(d.get("time"))
-                text = str(d.get("diagnosis") or "")
-                if t is None:
-                    continue
-                if any(kw in text for kw in CG_SHOCK_DIAG_KEYWORDS) \
-                        and month_start <= t <= month_end:
-                    hits.append((t, text))
-            if not hits:
+        hits = []
+        for d in hist:
+            if not isinstance(d, dict):
                 continue
+            t = _naive_utc(d.get("time"))
+            text = str(d.get("diagnosis") or "")
+            if t is None:
+                continue
+            if any(kw in text for kw in CG_SHOCK_DIAG_KEYWORDS):
+                hits.append((t, text))
+
+        if hits:
+            # 列表升序取最早一次，最早诊断时间所在月 = 归属月
             hits.sort(key=lambda x: x[0])
             hit_time, hit_text = hits[0]
+            if not (month_start <= hit_time <= month_end):
+                continue
             path = "diagnosis_history_list"
         else:
-            # 无诊断列表 → 按入科时间归属月份
+            # 兜底：诊断列表无命中 → 当前诊断命中关键词按入科时间归月
+            clin_text = str(stay.get("clinicalDiagnosis") or "")
+            if not any(kw in clin_text for kw in CG_SHOCK_DIAG_KEYWORDS):
+                continue
             t0 = _naive_utc(stay.get("icuAdmissionTime"))
             if t0 is None or not (month_start <= t0 <= month_end):
                 continue
-            hit_time = t0
-            hit_text = clin_text
+            hit_time, hit_text = t0, clin_text
             path = "clinical_diagnosis_fallback"
 
         row = dict(stay)
@@ -151,87 +179,122 @@ def filter_cg_denominator_stays(stays: list, month_start: datetime,
 
 
 # ============================================================
-# 纯函数：在科期间判定（不限入科后 1/3/6h，四项做过即可）
+# 纯函数：1/3/6h 窗口判定（诊断时间锚点，三窗独立）
 # ============================================================
 
-def evaluate_cg_windows(t0: datetime,
-                        stay_end: Optional[datetime],
-                        blood_gas_times: list,
-                        sputum_times: list,
-                        blood_culture_times: list,
-                        abx_time: Optional[datetime]) -> dict:
-    """在科区间 [icuAdmissionTime, icuDischargeTime] 判定四项（二值）。
+def evaluate_cg_windows(t0: datetime, ev: dict) -> dict:
+    """按 T0（最早诊断时间）判定 1h/3h/6h（二值，三窗独立）。
 
-    1h/3h/6h 三个窗口判定口径一致（四项在在科期间做过即可，不再限定
-    入科后 N 小时内）；仅 6h 额外要求血气 ≥2 条（复查血气）。
-    stay_end 为空（未出科）→ 用当前 UTC 时间兜底。
+    ev: {lab_time, abx_time, fluid_time, vaso_time,
+         lac3, lac6, bg_count_3h, cvp_time}
+      - lab_time / abx_time / fluid_time / vaso_time: T0 后首条命中时间
+      - lac3 / lac6: (T0, T0+3h] / (T0, T0+6h] 内首条乳酸值（无 → None）
+      - bg_count_3h: [T0, T0+3h] 内血气检验条数
+      - cvp_time: (T0, T0+6h] 内首条非空 CVP
+
+    嵌套窗口语义：时间差 ≤1h 则 1/3/6h 窗全满足；≤3h 则 3/6h 满足。
     """
+    ev = ev or {}
     t0 = _naive_utc(t0)
-    end = _naive_utc(stay_end) or datetime.utcnow()
-    if end < t0:
-        end = t0
 
-    bg_in = [t for t in (_naive_utc(x) for x in (blood_gas_times or []))
-             if t is not None and t0 <= t <= end]
-    sput_in = [t for t in (_naive_utc(x) for x in (sputum_times or []))
-               if t is not None and t0 <= t <= end]
-    bc_in = [t for t in (_naive_utc(x) for x in (blood_culture_times or []))
-             if t is not None and t0 <= t <= end]
-    abx_ok = _in(abx_time, t0, end)
+    lab_time = _naive_utc(ev.get("lab_time"))
+    abx_time = _naive_utc(ev.get("abx_time"))
+    fluid_time = _naive_utc(ev.get("fluid_time"))
+    vaso_time = _naive_utc(ev.get("vaso_time"))
+    cvp_time = _naive_utc(ev.get("cvp_time"))
+    lac3 = ev.get("lac3")
+    lac6 = ev.get("lac6")
+    bg_count_3h = int(ev.get("bg_count_3h") or 0)
 
-    bg_ok = bool(bg_in)
-    sput_ok = bool(sput_in)
-    bc_ok = bool(bc_in)
+    lab_delta = ((lab_time - t0).total_seconds() / 3600
+                 if lab_time and t0 else None)
+    abx_delta = ((abx_time - t0).total_seconds() / 3600
+                 if abx_time and t0 else None)
+    fluid_delta = ((fluid_time - t0).total_seconds() / 3600
+                   if fluid_time and t0 else None)
+    vaso_delta = ((vaso_time - t0).total_seconds() / 3600
+                  if vaso_time and t0 else None)
 
-    reasons = []
-    if not bg_ok:
-        reasons.append(R_BLOOD_GAS)
-    if not sput_ok:
-        reasons.append(R_SPUTUM)
-    if not bc_ok:
-        reasons.append(R_BLOOD_CULTURE)
-    if not abx_ok:
-        reasons.append(R_ANTIBIOTIC)
-
-    step1 = bg_ok
-    step2 = sput_ok and bc_ok and abx_ok
     result = {}
     for n in WINDOWS:
-        if n == 6:
-            recheck_ok = len(bg_in) >= 2
-            if not recheck_ok:
-                n_reasons = reasons + [R_RECHECK]
-            else:
-                n_reasons = list(reasons)
-            step3 = recheck_ok
-        else:
-            step3 = True
-            n_reasons = list(reasons)
-        finish = step1 and step2 and bool(step3)
+        reasons = []
 
+        # ① 检验（首条，嵌套窗口）
+        if lab_delta is None:
+            lab_ok, reasons = False, reasons + [R_EXAM_MISSING]
+        elif lab_delta <= n:
+            lab_ok = True
+        else:
+            lab_ok = False
+            reasons = reasons + [R_EXAM_LATE]
+
+        # ② 抗生素（首条，嵌套窗口）
+        if abx_delta is None:
+            abx_ok, reasons = False, reasons + [R_ANTIBIOTIC]
+        elif abx_delta <= n:
+            abx_ok = True
+        else:
+            abx_ok = False
+            reasons = reasons + [R_AB_LATE]
+
+        # ③ 窗口附加项
+        extra_ok = True
+        if n >= 3:
+            # 3h 起：复方氯化钠 ≤3h（6h 窗不重复要求，见口径注释）
+            if n == 3:
+                if fluid_delta is None or fluid_delta > 3:
+                    extra_ok = False
+                    reasons = reasons + [R_FLUID]
+                # 乳酸>2 → 3h 内血气 ≥2 次（复查血气）
+                if lac3 is not None and lac3 > LACTATE_RECHECK_THRESHOLD \
+                        and bg_count_3h < 2:
+                    extra_ok = False
+                    reasons = reasons + [R_RECHECK]
+            if n == 6:
+                # 去甲肾上腺/间羟胺 ≤6h
+                if vaso_delta is None or vaso_delta > 6:
+                    extra_ok = False
+                    reasons = reasons + [R_VASO]
+                # 乳酸>4 → T0 后 6h 内 CVP 非空
+                if lac6 is not None and lac6 > LACTATE_CVP_THRESHOLD \
+                        and cvp_time is None:
+                    extra_ok = False
+                    reasons = reasons + [R_CVP]
+
+        finish = lab_ok and abx_ok and extra_ok
         result[f"bundle_{n}h"] = {
             "finish": finish,
-            "step1": step1,
-            "step2": step2,
-            "step3": bool(step3),
-            "finish_path": "cg_stay_four_items",
-            "reasons": n_reasons,
-            # 判定列映射: a1=血气, b3=第二步(培养+抗生素)
-            "a1": bg_ok,
-            "b1": bc_ok,
-            "b2": sput_ok and bc_ok,
-            "b3": step2,
+            "step1": lab_ok,
+            "step2": abx_ok,
+            "step3": bool(extra_ok),
+            "finish_path": "cg_diag_time_windows",
+            "reasons": reasons,
+            # 判定列映射: a1=检验(首条), b3=抗生素
+            "a1": lab_ok,
+            "b1": None,
+            "b2": None,
+            "b3": abx_ok,
             "c1": None, "c2": None, "c3": None,
             "t0": t0,
-            "stay_end": end,
-            "b3_reason": n_reasons[0] if not step2 else None,
-            # 在科期间证据时间（明细红字/时间列用）
-            "blood_gas_time": min(bg_in) if bg_in else None,
-            "blood_gas_count": len(bg_in),
-            "sputum_time": min(sput_in) if sput_in else None,
-            "culture_time": min(bc_in) if bc_in else None,
+            "lab_time": lab_time if lab_ok else None,
+            "lab_name": ev.get("lab_name") or "",
+            "blood_gas_time": (lab_time if lab_ok and ev.get("lab_name")
+                               and "血气" in str(ev.get("lab_name")) else None),
+            "sputum_time": (lab_time if lab_ok and ev.get("lab_name")
+                            and "细菌培养" in str(ev.get("lab_name")) else None),
+            "culture_time": (lab_time if lab_ok and ev.get("lab_name")
+                             and "血培养" in str(ev.get("lab_name")) else None),
             "antibiotic_time": abx_time if abx_ok else None,
-            "has_lactate_recheck": (len(bg_in) >= 2) if n == 6 else None,
+            "fluid_time": fluid_time if (n == 3 and fluid_delta is not None
+                                         and fluid_delta <= 3) else None,
+            "vaso_time": vaso_time if (n == 6 and vaso_delta is not None
+                                       and vaso_delta <= 6) else None,
+            "cvp_time": cvp_time if (n == 6 and cvp_time is not None) else None,
+            "lactate_initial": lac6 if lac6 is not None else lac3,
+            "has_lactate_recheck": (
+                None if lac3 is None
+                else (bg_count_3h >= 2
+                      if lac3 > LACTATE_RECHECK_THRESHOLD else True)),
         }
     return result
 
@@ -241,7 +304,7 @@ def evaluate_cg_windows(t0: datetime,
 # ============================================================
 
 def get_bundle_data_cg(dept_codes: list, start_date: str, end_date: str) -> dict:
-    """cg 简化口径主入口。返回:
+    """cg 口径主入口。返回:
     {total, h1_num, h3_num, h6_num, h1_patients, h3_patients, h6_patients,
      den_patients, old_shock_count, candidate_mode}
     """
@@ -257,12 +320,13 @@ def get_bundle_data_cg(dept_codes: list, start_date: str, end_date: str) -> dict
         "old_shock_count": 0, "candidate_mode": "cg",
     }
 
-    # ---- 1. 在科记录（重叠月）+ clinicalDiagnosis / diagnosisHistoryList 命中 ----
+    # ---- 1. 在科记录（取窗放宽 ±90 天，月归属由最早诊断时间决定）----
+    lookback = timedelta(days=DEN_STAY_LOOKBACK_DAYS)
     query: dict = {
         "status": {"$ne": "invalid"},
-        "icuAdmissionTime": {"$lte": month_end},
+        "icuAdmissionTime": {"$lte": month_end + lookback},
         "$or": [
-            {"icuDischargeTime": {"$gte": month_start}},
+            {"icuDischargeTime": {"$gte": month_start - lookback}},
             {"icuDischargeTime": None},
             {"icuDischargeTime": {"$exists": False}},
         ],
@@ -287,10 +351,10 @@ def get_bundle_data_cg(dept_codes: list, start_date: str, end_date: str) -> dict
 
     rows = filter_cg_denominator_stays(stays, month_start, month_end)
 
-    # ---- 2. 组装分母行 ----
+    # ---- 2. 组装分母行（T0 = 最早诊断命中时间）----
     den_patients: list = []
     for row in rows:
-        t0 = row.get("icuAdmissionTime")
+        t0 = row.get("cg_diag_hit_time")
         if not isinstance(t0, datetime):
             continue
         _id = str(row.get("_id", ""))
@@ -306,15 +370,17 @@ def get_bundle_data_cg(dept_codes: list, start_date: str, end_date: str) -> dict
             "sc_pid": _id,
             "dc_pid": event_id,
             "diagnose": row.get("cg_diag_text", ""),
-            "diagnosisTime": row.get("cg_diag_hit_time"),
-            "icuAdmissionTime": t0,
+            "diagnosisTime": t0,
+            "icuAdmissionTime": row.get("icuAdmissionTime"),
             "icuDischargeTime": row.get("icuDischargeTime"),
             "t0": t0,
-            "t0_source": "icu_admission",
+            "t0_source": ("diagnosis_history_list"
+                          if row.get("cg_diag_path") == "diagnosis_history_list"
+                          else "icu_admission"),
             "source": ("cg_diagnosis_history_list"
                        if row.get("cg_diag_path") == "diagnosis_history_list"
                        else "cg_clinical_diagnosis"),
-            "cg_diag_hit_time": row.get("cg_diag_hit_time"),
+            "cg_diag_hit_time": t0,
             "cg_diag_path": row.get("cg_diag_path", ""),
             # 候选字段（详情页过滤/列渲染用；新口径下恒为诊断入组）
             "candidate_status": "high_probability",
@@ -336,22 +402,14 @@ def get_bundle_data_cg(dept_codes: list, start_date: str, end_date: str) -> dict
     # ---- 3. 证据批量抓取 ----
     evidence = _fetch_evidence(den_patients)
 
-    # ---- 4. 逐患者在科期间判定 ----
+    # ---- 4. 逐患者按诊断时间判窗 ----
     for pat in den_patients:
         ev = evidence.get(pat["exclusion_key"], {})
         try:
-            windows = evaluate_cg_windows(
-                pat["t0"],
-                pat.get("icuDischargeTime"),
-                ev.get("blood_gas_times", []),
-                ev.get("sputum_times", []),
-                ev.get("blood_culture_times", []),
-                ev.get("abx_time"),
-            )
+            windows = evaluate_cg_windows(pat["t0"], ev)
         except Exception as _exc:
-            logger.warning("cg stay eval failed for %s: %s", pat.get("mrn"), _exc)
-            windows = evaluate_cg_windows(
-                pat["t0"], pat.get("icuDischargeTime"), [], [], [], None)
+            logger.warning("cg window eval failed for %s: %s", pat.get("mrn"), _exc)
+            windows = evaluate_cg_windows(pat["t0"], {})
 
         pat["v3"] = _synthesize_v3(pat, windows, ev)
         if windows["bundle_1h"]["finish"]:
@@ -368,87 +426,292 @@ def get_bundle_data_cg(dept_codes: list, start_date: str, end_date: str) -> dict
 
 
 def _fetch_evidence(den_patients: list) -> Dict[str, dict]:
-    """按 exclusion_key 返回 {blood_gas_times, sputum_times, blood_culture_times,
-    abx_time, abx_name}。单源失败只影响该源，不丢分母。"""
+    """按 exclusion_key 抓证据。单源失败只影响该源，不丢分母。
+
+    返回 {key: {lab_time, lab_name, lab_time_field, abx_time, abx_name,
+                abx_time_field, fluid_time, fluid_time_field,
+                vaso_time, vaso_name, vaso_time_field,
+                lactates, lac3, lac6, bg_count_3h, cvp_time, cvp_value}}
+    lactates = [{time, value, source, time_field}, ...] 时间升序（T0 后 6h 内）；
+    *_time_field 记录取值字段（collectTime/startTime/...），供明细数据源溯源。
+    """
     from db import get_client
 
     ev: Dict[str, dict] = {p["exclusion_key"]: {
-        "blood_gas_times": [], "sputum_times": [], "blood_culture_times": [],
-        "abx_time": None, "abx_name": None,
+        "lab_time": None, "lab_name": "", "lab_time_field": None,
+        "abx_time": None, "abx_name": None, "abx_time_field": None,
+        "fluid_time": None, "fluid_time_field": None,
+        "vaso_time": None, "vaso_name": None, "vaso_time_field": None,
+        "lactates": [],          # [{time, value, source, time_field}]
+        "lac3": None, "lac6": None,
+        "bg_count_3h": 0,
+        "cvp_time": None, "cvp_value": None,
     } for p in den_patients}
+    if not den_patients:
+        return ev
 
-    # ---- VI_ICU_ZYYZ 医嘱（血气/痰培养/血培养，一次批量查，无状态过滤）----
+    t0_by_key = {p["exclusion_key"]: _naive_utc(p["t0"]) for p in den_patients}
+    min_t0 = min(t for t in t0_by_key.values() if t)
+    max_end = max(t for t in t0_by_key.values() if t) + timedelta(
+        days=EVIDENCE_LOOKAHEAD_DAYS)
+
+    his_map: Dict[str, list] = {}   # hisPid -> [exclusion_key]
+    sc_map: Dict[str, list] = {}    # sc_pid -> [exclusion_key]
+    for p in den_patients:
+        key = p["exclusion_key"]
+        if p.get("hisPid"):
+            his_map.setdefault(str(p["hisPid"]), []).append(key)
+        if p.get("sc_pid"):
+            sc_map.setdefault(str(p["sc_pid"]), []).append(key)
+
+    def _time_range(field):
+        return {field: {"$gte": min_t0, "$lte": max_end}}
+
+    # ---- VI_ICU_EXAM（检验池首条 + 3h 血气计数 + 乳酸检验时间表）----
+    # 乳酸值来自 ITEM，时间经 reportID 关联回本查询命中的检验
+    exam_by_report: Dict[str, tuple] = {}   # reportID -> (hisPid, eff, field, name)
     try:
         dc = get_client("DataCenter")["DataCenter"]
-        dc_map = {}  # dc_pid -> exclusion_key 列表（同 hisPid 可能对应多行）
-        for p in den_patients:
-            dc_map.setdefault(str(p["dc_pid"]), []).append(p["exclusion_key"])
-        min_t0 = min(p["t0"] for p in den_patients)
-        # 在科期间判定：查询上界取各自出科时间（未出科用当前时间兜底）
-        _now = datetime.utcnow()
-        max_end = max((_naive_utc(p.get("icuDischargeTime")) or _now)
-                      for p in den_patients)
-        combined = ("|".join([_BGA_RE.pattern,
-                              re.escape(_SPUTUM_KW),
-                              re.escape(_BLOOD_CULTURE_KW)]))
-        docs = dc.VI_ICU_ZYYZ.find(
-            {"pid": {"$in": list(dc_map.keys())},
-             "orderName": {"$regex": combined},
-             "orderTime": {"$gte": min_t0, "$lte": max_end}},
-            {"pid": 1, "orderName": 1, "orderTime": 1},
-        ).sort("orderTime", 1)
+        time_or = [_time_range("collectTime"), _time_range("recvTime"),
+                   _time_range("authTime")]
+        name_re = "|".join(re.escape(k)
+                           for k in (*LAB_POOL_KEYWORDS, "乳酸"))
+        docs = dc.VI_ICU_EXAM.find(
+            {"hisPid": {"$in": list(his_map.keys())},
+             "name": {"$regex": name_re},
+             "$or": time_or},
+            {"hisPid": 1, "name": 1, "reportID": 1,
+             "collectTime": 1, "recvTime": 1, "authTime": 1},
+        )
         for doc in docs:
-            t = doc.get("orderTime")
-            if not isinstance(t, datetime):
+            eff, eff_field = _exam_eff(doc)
+            if eff is None:
                 continue
-            name = str(doc.get("orderName") or "")
-            for key in dc_map.get(str(doc.get("pid") or ""), []):
-                if _BGA_RE.search(name):
-                    ev[key]["blood_gas_times"].append(t)
-                if _SPUTUM_KW in name:
-                    ev[key]["sputum_times"].append(t)
-                if _BLOOD_CULTURE_KW in name:
-                    ev[key]["blood_culture_times"].append(t)
+            name = str(doc.get("name") or "")
+            rid = str(doc.get("reportID") or "")
+            if rid and "乳酸" in name:
+                exam_by_report.setdefault(
+                    rid, (str(doc.get("hisPid") or ""), eff, eff_field, name))
+            is_lab = _LAB_RE.search(name) is not None
+            is_bga = _BGA_RE.search(name) is not None
+            if not (is_lab or is_bga):
+                continue
+            for key in his_map.get(str(doc.get("hisPid") or ""), []):
+                t0 = t0_by_key.get(key)
+                if t0 is None or eff <= t0:
+                    continue
+                rec = ev[key]
+                # 检验池首条（最早）
+                if is_lab and (rec["lab_time"] is None or eff < rec["lab_time"]):
+                    rec["lab_time"] = eff
+                    rec["lab_name"] = name
+                    rec["lab_time_field"] = eff_field
+                # 3h 内血气条数（复查血气判据）
+                if is_bga and eff <= t0 + 3 * _H:
+                    rec["bg_count_3h"] += 1
     except Exception as _exc:
-        logger.warning("cg order evidence fetch failed: %s", _exc)
+        logger.warning("cg VI_ICU_EXAM evidence fetch failed: %s", _exc)
 
-    # ---- drugExe 抗生素（现有关键词逻辑，逐患者，首条命中）----
+    # ---- VI_ICU_EXAM_ITEM 乳酸（itemCode=11422，时间关联回检验）----
+    try:
+        dc = get_client("DataCenter")["DataCenter"]
+        items = dc.VI_ICU_EXAM_ITEM.find(
+            {"hisPid": {"$in": list(his_map.keys())},
+             "itemCode": LACTATE_ITEM_CODE,
+             "authTime": {"$gte": min_t0, "$lte": max_end}},
+            {"hisPid": 1, "examID": 1, "reportID": 1, "result": 1,
+             "authTime": 1},
+        )
+        for it in items:
+            rid = str(it.get("reportID") or it.get("examID") or "")
+            linked = exam_by_report.get(rid)
+            if linked and linked[0] == str(it.get("hisPid") or ""):
+                eff, lac_field = linked[1], linked[2]
+                lac_src = "VI_ICU_EXAM(报告关联)"
+            else:
+                eff, lac_field = _naive_utc(it.get("authTime")), "authTime"
+                lac_src = "VI_ICU_EXAM_ITEM"
+            if eff is None:
+                continue
+            try:
+                val = float(str(it.get("result") or "").strip())
+            except (TypeError, ValueError):
+                continue
+            for key in his_map.get(str(it.get("hisPid") or ""), []):
+                t0 = t0_by_key.get(key)
+                if t0 is None or not (t0 < eff <= t0 + 6 * _H):
+                    continue
+                ev[key]["lactates"].append(
+                    {"time": eff, "value": val,
+                     "source": lac_src, "time_field": lac_field})
+        for rec in ev.values():
+            rec["lactates"].sort(key=lambda x: x["time"])
+        # lac3 / lac6 = 各窗口内首条乳酸值（触发复查血气 / CVP 的判据）
+        for key, rec in ev.items():
+            t0 = t0_by_key.get(key)
+            if t0 is None:
+                continue
+            rec["lac3"] = next((lac["value"] for lac in rec["lactates"]
+                                if lac["time"] <= t0 + 3 * _H), None)
+            rec["lac6"] = next((lac["value"] for lac in rec["lactates"]
+                                if lac["time"] <= t0 + 6 * _H), None)
+    except Exception as _exc:
+        logger.warning("cg lactate evidence fetch failed: %s", _exc)
+
+    # ---- drugExe（抗生素 / 复方氯化钠 / 升压药，首条命中）----
     try:
         sc = get_client("SmartCare")["SmartCare"]
-        for p in den_patients:
-            try:
-                t0 = p["t0"]
-                # 在科期间：出科时间兜底当前时间
-                t_end = _naive_utc(p.get("icuDischargeTime")) or datetime.utcnow()
-                docs = sc.drugExe.find(
-                    {"pid": p["sc_pid"],
-                     "startTime": {"$gte": t0, "$lte": t_end}},
-                    {"drugList.name": 1, "startTime": 1},
-                ).sort("startTime", 1)
-                for dd in docs:
-                    st = dd.get("startTime")
-                    if not st:
-                        continue
-                    for dl in dd.get("drugList", []):
-                        name = str(dl.get("name", ""))
-                        is_abx = any(kw in name for kw in ABX_KEYWORDS)
-                        if is_abx and not any(kw in name for kw in NON_ABX_KEYWORDS):
-                            ev[p["exclusion_key"]]["abx_time"] = st
-                            ev[p["exclusion_key"]]["abx_name"] = name
-                            break
-                    if ev[p["exclusion_key"]]["abx_time"]:
-                        break
-            except Exception as _exc:
-                logger.warning("cg abx fetch failed for %s: %s", p.get("mrn"), _exc)
+        time_or = [_time_range("startTime"), _time_range("planStartTime"),
+                   _time_range("orderTime")]
+        docs = sc.drugExe.find(
+            {"pid": {"$in": list(sc_map.keys())}, "$or": time_or},
+            {"pid": 1, "drugList.name": 1,
+             "startTime": 1, "planStartTime": 1, "orderTime": 1},
+        )
+        for doc in docs:
+            st, st_field = _drug_start(doc)
+            if st is None:
+                continue
+            names = [str(dl.get("name") or "")
+                     for dl in (doc.get("drugList") or [])]
+            is_abx = False
+            abx_name = None
+            is_fluid = False
+            is_vaso = False
+            vaso_name = None
+            for name in names:
+                if not name:
+                    continue
+                if not is_abx and _ABX_RE.search(name) \
+                        and not _NON_ABX_RE.search(name):
+                    is_abx, abx_name = True, name
+                if not is_fluid and FLUID_KEYWORD in name:
+                    is_fluid = True
+                if not is_vaso and _VASO_RE.search(name):
+                    is_vaso, vaso_name = True, name
+            if not (is_abx or is_fluid or is_vaso):
+                continue
+            for key in sc_map.get(str(doc.get("pid") or ""), []):
+                t0 = t0_by_key.get(key)
+                if t0 is None or st <= t0:
+                    continue
+                rec = ev[key]
+                if is_abx and (rec["abx_time"] is None or st < rec["abx_time"]):
+                    rec["abx_time"] = st
+                    rec["abx_name"] = abx_name
+                    rec["abx_time_field"] = st_field
+                if is_fluid and (rec["fluid_time"] is None
+                                 or st < rec["fluid_time"]):
+                    rec["fluid_time"] = st
+                    rec["fluid_time_field"] = st_field
+                if is_vaso and (rec["vaso_time"] is None
+                                or st < rec["vaso_time"]):
+                    rec["vaso_time"] = st
+                    rec["vaso_name"] = vaso_name
+                    rec["vaso_time_field"] = st_field
     except Exception as _exc:
-        logger.warning("cg drugExe connect failed: %s", _exc)
+        logger.warning("cg drugExe evidence fetch failed: %s", _exc)
+
+    # ---- bedside 中心静脉压（param_cvp，T0 后 6h 内非空）----
+    try:
+        sc = get_client("SmartCare")["SmartCare"]
+        docs = sc.bedside.find(
+            {"pid": {"$in": list(sc_map.keys())},
+             "code": CVP_BEDSIDE_CODE,
+             "time": {"$gte": min_t0, "$lte": max_end}},
+            {"pid": 1, "time": 1, "strVal": 1},
+        )
+        for doc in docs:
+            str_val = str(doc.get("strVal") or "").strip()
+            if not str_val:
+                continue
+            t = _naive_utc(doc.get("time"))
+            if t is None:
+                continue
+            for key in sc_map.get(str(doc.get("pid") or ""), []):
+                t0 = t0_by_key.get(key)
+                if t0 is None or not (t0 < t <= t0 + 6 * _H):
+                    continue
+                rec = ev[key]
+                if rec["cvp_time"] is None or t < rec["cvp_time"]:
+                    rec["cvp_time"] = t
+                    rec["cvp_value"] = str_val
+    except Exception as _exc:
+        logger.warning("cg CVP evidence fetch failed: %s", _exc)
 
     return ev
 
 
 def _synthesize_v3(pat: dict, windows: dict, ev: dict) -> dict:
-    """合成与 _build_v3_dict 契约兼容的 v3 dict（详情页读取）。"""
-    w6 = windows["bundle_6h"]
+    """合成与 _build_v3_dict 契约兼容的 v3 dict（详情页读取）。
+
+    evidence = 数据源溯源（2026-12 明细展示用）：每项带来源集合、命中
+    名称/值、时间及取值字段（collectTime/startTime/authTime...）、以及
+    相对 T0 各窗口是否命中（within），供界面排查追踪。
+    """
+    ev = ev or {}
+    w3 = windows["bundle_3h"]
+    t0 = _naive_utc(pat.get("t0"))
+    lactates = ev.get("lactates") or []
+    lac3, lac6 = ev.get("lac3"), ev.get("lac6")
+    lac_initial = lac6 if lac6 is not None else lac3
+    lac_initial_time = None
+    if lac_initial is not None:
+        for lac in lactates:
+            if lac.get("value") == lac_initial:
+                lac_initial_time = lac.get("time")
+                break
+
+    def _within(ts, hours):
+        """相对 T0 的各窗口命中（时间缺失 → 全 False）。"""
+        ts = _naive_utc(ts)
+        if ts is None or t0 is None:
+            return {f"{h}h": False for h in hours}
+        d = (ts - t0).total_seconds() / 3600
+        return {f"{h}h": d <= h for h in hours}
+
+    lac0 = lactates[0] if lactates else None
+    t0_src = ("patient.diagnosisHistoryList(最早命中)"
+              if pat.get("cg_diag_path") == "diagnosis_history_list"
+              else "patient.icuAdmissionTime(兜底)")
+    evidence = {
+        "t0": {"source": t0_src, "time": t0},
+        "lab": {"source": "DataCenter.VI_ICU_EXAM",
+                "name": ev.get("lab_name") or "",
+                "time": ev.get("lab_time"),
+                "time_field": ev.get("lab_time_field"),
+                "within": _within(ev.get("lab_time"), (1, 3, 6))},
+        "abx": {"source": "SmartCare.drugExe",
+                "name": ev.get("abx_name") or "",
+                "time": ev.get("abx_time"),
+                "time_field": ev.get("abx_time_field"),
+                "within": _within(ev.get("abx_time"), (1, 3, 6))},
+        "fluid": {"source": "SmartCare.drugExe",
+                  "name": FLUID_KEYWORD,
+                  "time": ev.get("fluid_time"),
+                  "time_field": ev.get("fluid_time_field"),
+                  "within": _within(ev.get("fluid_time"), (3,))},
+        "vaso": {"source": "SmartCare.drugExe",
+                 "name": ev.get("vaso_name") or "",
+                 "time": ev.get("vaso_time"),
+                 "time_field": ev.get("vaso_time_field"),
+                 "within": _within(ev.get("vaso_time"), (6,))},
+        "lactate": {"source": (lac0 or {}).get("source", ""),
+                    "name": ("itemCode=%s" % LACTATE_ITEM_CODE),
+                    "value": (lac0 or {}).get("value"),
+                    "time": (lac0 or {}).get("time"),
+                    "time_field": (lac0 or {}).get("time_field"),
+                    "within": _within((lac0 or {}).get("time"), (3, 6))},
+        "cvp": {"source": "SmartCare.bedside(code=%s)" % CVP_BEDSIDE_CODE,
+                "name": (ev.get("cvp_value") or ""),
+                "time": ev.get("cvp_time"),
+                "time_field": "time",
+                "within": {"6h": ev.get("cvp_time") is not None}},
+        "bg_count_3h": int(ev.get("bg_count_3h") or 0),
+        "lac3": lac3,
+        "lac6": lac6,
+    }
+
     return {
         "t0": pat["t0"],
         "mrn": pat.get("mrn", ""),
@@ -459,12 +722,23 @@ def _synthesize_v3(pat: dict, windows: dict, ev: dict) -> dict:
                  "has_organ_dysfunction": True, "reason": "CG_DIAGNOSIS_LIST"},
         "is_septic_shock": True,
         # 遭遇级证据（顶层展示）
-        "antibiotic_time": ev.get("abx_time"),
-        "antibiotic_name": ev.get("abx_name") or "",
-        "blood_gas_times": ev.get("blood_gas_times", []),
-        "has_lactate_recheck": w6.get("has_lactate_recheck"),
-        # 无乳酸/MAP/升压药等旧口径数据 — 明细列显示 "—"
-        "lactate_all": [],
+        "antibiotic_time": (ev or {}).get("abx_time"),
+        "antibiotic_name": (ev or {}).get("abx_name") or "",
+        "vaso_name": (ev or {}).get("vaso_name") or "",
+        "vaso_start_time": (ev or {}).get("vaso_time"),
+        "blood_gas_times": ([w3.get("blood_gas_time")]
+                            if w3.get("blood_gas_time") else []),
+        "has_lactate_recheck": w3.get("has_lactate_recheck"),
+        "lactate_initial": lac_initial,
+        "lactate_initial_time": lac_initial_time,
+        "lactate_all": [{"value": lac.get("value"),
+                         "sample_time": lac.get("time"),
+                         "source": "{}.{}".format(
+                             lac.get("source") or "",
+                             lac.get("time_field") or "").strip(".")}
+                        for lac in lactates],
+        # 数据源溯源（明细展开行「数据源」卡片）
+        "evidence": evidence,
         "sofa": None,
         "clinical_layer": None,
         "candidate_info": {

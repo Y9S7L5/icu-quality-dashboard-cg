@@ -18,7 +18,7 @@
       <div class="info-row">
         <span class="info-label">⏱️ T0:</span>
         <span class="info-value">{{ data.t0 || patient.t0 || patient.admit_time || '—' }}</span>
-        <span class="info-hint">(首条医嘱时间)</span>
+        <span class="info-hint">({{ isCgWindow ? '最早诊断时间' : '首条医嘱时间' }})</span>
       </div>
     </div>
 
@@ -26,6 +26,30 @@
     <div class="verdict-banner" :class="verdict.cls">
       <span class="vb-text">{{ verdict.text }}</span>
       <span class="vb-window" v-if="windowLabel">窗口 {{ windowLabel }}</span>
+    </div>
+
+    <!-- 数据源溯源（cg 诊断时间锚点口径：命中数据源+取值字段+各窗口命中） -->
+    <div v-if="evidenceItems.length" class="evidence-card">
+      <div class="card-title" @click="showEvidence = !showEvidence">
+        <span>🔍 数据源（命中明细 · 排查追踪）</span>
+        <span class="guide-toggle">{{ showEvidence ? '▼' : '▶' }}</span>
+      </div>
+      <div v-if="showEvidence" class="evidence-list">
+        <div v-for="it in evidenceItems" :key="it.key" class="ev-row">
+          <span class="ev-label">{{ it.label }}</span>
+          <span class="ev-main">
+            <span class="ev-source">{{ it.source }}</span>
+            <span class="ev-name" v-if="it.name">{{ it.name }}</span>
+            <span class="ev-miss" v-if="!it.name && it.key !== 't0'">未命中</span>
+            <span class="ev-time" v-if="it.time">{{ it.time }}</span>
+            <span class="ev-field" v-if="it.timeField">字段 {{ it.timeField }}</span>
+          </span>
+          <span class="ev-wins" v-if="it.within">
+            <em v-for="(ok, w) in it.within" :key="w" :class="ok ? 'ok' : 'no'">{{ w }} {{ ok ? '✓' : '✗' }}</em>
+          </span>
+        </div>
+        <div v-if="evidenceNote" class="ev-note">{{ evidenceNote }}</div>
+      </div>
     </div>
 
     <!-- P3: 门控徽章行（点击展开/收起 K/I/S 明细） -->
@@ -408,6 +432,47 @@ const showLactateTable = ref(false)
 const showSofa = ref(false)
 const showCandidate = ref(false)
 const showGates = ref(false)
+const showEvidence = ref(true)
+
+// ── 数据源溯源（cg 诊断时间锚点口径 evidence 结构）──
+const isCgWindow = computed(() => props.data.finish_path === 'cg_diag_time_windows')
+
+const evidenceItems = computed(() => {
+  const e = props.data.evidence
+  if (!e) return []
+  const rows = []
+  const push = (key, label, item, nameOverride) => {
+    if (!item) return
+    rows.push({
+      key,
+      label,
+      source: item.source || '',
+      name: nameOverride !== undefined ? nameOverride : (item.name || ''),
+      time: item.time || '',
+      timeField: item.time_field || '',
+      within: item.within || null,
+    })
+  }
+  push('t0', 'T0 诊断', e.t0)
+  push('lab', '检验', e.lab)
+  push('abx', '抗生素', e.abx)
+  push('fluid', '复方氯化钠', e.fluid)
+  push('vaso', '升压药', e.vaso)
+  push('lactate', '乳酸', e.lactate,
+       e.lactate?.value != null ? `${e.lactate.value} mmol/L` : '')
+  push('cvp', '中心静脉压', e.cvp,
+       e.cvp?.name ? `${e.cvp.name}` : '')
+  return rows
+})
+
+const evidenceNote = computed(() => {
+  const e = props.data.evidence
+  if (!e) return ''
+  const parts = [`3h内血气检验 ${e.bg_count_3h ?? 0} 次（复查血气判据）`]
+  if (e.lac3 != null) parts.push(`3h内首条乳酸 ${e.lac3}，>2 需3h内复查血气`)
+  if (e.lac6 != null) parts.push(`6h内首条乳酸 ${e.lac6}，>4 需6h内测CVP`)
+  return parts.join(' · ')
+})
 
 // ── P3: 结论横幅 ──
 const verdict = computed(() => verdictOf({ v3: props.data, excluded: props.patient.excluded }))
@@ -591,12 +656,38 @@ function lacRowClass(lac) {
   border-radius: 8px;
 }
 
-.info-card, .timeline-card, .group-card, .reason-card, .quality-card, .infection-site-card {
+.info-card, .timeline-card, .group-card, .reason-card, .quality-card, .infection-site-card, .evidence-card {
   background: var(--bg-surface);
   border: 1px solid var(--border);
   border-radius: 8px;
   padding: 12px 16px;
 }
+
+/* ── 数据源溯源卡片 ── */
+.evidence-card .card-title { cursor: pointer; user-select: none; }
+.evidence-list { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
+.ev-row {
+  display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap;
+  background: var(--bg-subtle); border: 1px solid var(--border);
+  border-radius: 6px; padding: 6px 10px; font-size: 12px;
+}
+.ev-label {
+  flex-shrink: 0; min-width: 76px; font-weight: 700; color: var(--brand);
+}
+.ev-main { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; min-width: 0; flex: 1; }
+.ev-source { color: var(--text-faint); font-family: ui-monospace, Consolas, monospace; font-size: 11px; }
+.ev-name { color: var(--text-title); font-weight: 600; }
+.ev-miss { color: #c62828; font-weight: 600; }
+.ev-time { color: var(--text-body); font-family: ui-monospace, Consolas, monospace; }
+.ev-field {
+  color: var(--text-faint); font-size: 11px; background: var(--bg-surface);
+  border: 1px dashed var(--border-strong); border-radius: 4px; padding: 0 5px;
+}
+.ev-wins { display: flex; gap: 6px; flex-shrink: 0; }
+.ev-wins em { font-style: normal; font-size: 11px; font-weight: 700; padding: 1px 6px; border-radius: 4px; }
+.ev-wins em.ok { background: #e6f6ec; color: #0a7d33; }
+.ev-wins em.no { background: #fdecea; color: #c62828; }
+.ev-note { margin-top: 4px; color: var(--text-faint); font-size: 11px; line-height: 1.6; }
 
 /* ── P3: 结论横幅 ── */
 .verdict-banner {

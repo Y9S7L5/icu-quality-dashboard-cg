@@ -71,7 +71,14 @@ export const REASON_MAP = {
   'SPUTUM_CULTURE_MISSING': '痰培养(细菌培养)未做',
   'BLOOD_CULTURE_MISSING': '血培养(血培养鉴定)未做',
   'ANTIBIOTIC_MISSING': '抗生素未执行',
-  'RECHECK_BGA_MISSING': '6h内血气复查<2次',
+  'RECHECK_BGA_MISSING': '3h内血气复查<2次',
+  /* ICU-05 cg 诊断时间锚点口径（2026-12）原因码 */
+  'EXAM_MISSING': '检验(血气/培养)未做',
+  'EXAM_LATE': '检验超出时间窗',
+  'AB_LATE': '抗生素超出时间窗',
+  'FLUID_MISSING': '3h内未用复方氯化钠',
+  'VASO_MISSING': '6h内未用去甲肾上腺/间羟胺',
+  'CVP_MISSING': '6h内未测中心静脉压(CVP)',
 }
 
 /* gate 级原因（未进判定，非数据缺失） —— 与 finish=None 的"数据缺失"区分开 */

@@ -1,12 +1,13 @@
 # -*- coding: utf-8 -*-
-"""ICU-05 cg 简化口径（bundle_cg）纯函数测试 — 无 Mongo。"""
+"""ICU-05 cg 诊断时间锚点口径（bundle_cg）纯函数测试 — 无 Mongo。"""
 from datetime import datetime, timedelta
 
 from config.bundle_rules import CG_CONFIRM_DIAG_KEYWORDS, CG_SHOCK_DIAG_KEYWORDS
 from scoring.bundle_cg import (
     filter_cg_denominator_stays,
     evaluate_cg_windows,
-    R_BLOOD_GAS, R_SPUTUM, R_BLOOD_CULTURE, R_ANTIBIOTIC, R_RECHECK,
+    R_EXAM_MISSING, R_EXAM_LATE, R_ANTIBIOTIC, R_AB_LATE,
+    R_FLUID, R_RECHECK, R_VASO, R_CVP,
 )
 
 # 月边界（naive UTC 帧，与 tzutil utc_day_start/end 同构的简化值）
@@ -26,29 +27,45 @@ def _stay(diagnosis_list=None, admit=datetime(2026, 6, 10, 8), discharge=None,
 
 
 # ============================================================
-# 分母筛选（两关：clinicalDiagnosis 命中 → 月归属）
+# 分母筛选（诊断列表最早命中 → 归最早诊断月）
 # ============================================================
 
-def test_hit_shock_keywords_in_month_included():
-    stays = [_stay([{"diagnosis": "感染性休克", "time": datetime(2026, 6, 12)}])]
+def test_hit_in_month_included_earliest_wins():
+    stays = [_stay([{"diagnosis": "感染性休克", "time": datetime(2026, 6, 12)},
+                    {"diagnosis": "脓毒性休克", "time": datetime(2026, 6, 3)}])]
     out = filter_cg_denominator_stays(stays, M_START, M_END)
     assert len(out) == 1
-    assert out[0]["cg_diag_hit_time"] == datetime(2026, 6, 12)
+    assert out[0]["cg_diag_hit_time"] == datetime(2026, 6, 3)
     assert out[0]["cg_diag_path"] == "diagnosis_history_list"
 
-    stays = [_stay([{"diagnosis": "脓毒性休克", "time": datetime(2026, 6, 5)}])]
-    assert len(filter_cg_denominator_stays(stays, M_START, M_END)) == 1
+
+def test_earliest_hit_month_attraction():
+    """最早诊断在 5 月（列表另有 6 月命中）→ 归 5 月，6 月分母不含。"""
+    stays = [_stay([{"diagnosis": "感染性休克", "time": datetime(2026, 6, 12)},
+                    {"diagnosis": "脓毒性休克", "time": datetime(2026, 5, 3)}])]
+    assert filter_cg_denominator_stays(stays, M_START, M_END) == []
+    # 同一患者在 5 月查询下入组
+    assert len(filter_cg_denominator_stays(
+        stays, datetime(2026, 5, 1), datetime(2026, 5, 31, 23, 59, 59))) == 1
 
 
-def test_clinical_gate_blocks_history_hit():
-    """clinicalDiagnosis 不命中 → 即使诊断列表有月内命中也不入组（第一关）。"""
-    stays = [_stay([{"diagnosis": "脓毒性休克", "time": datetime(2026, 6, 12)}],
-                   clinical="肺部感染;Ⅱ型呼吸衰竭")]
+def test_hit_outside_month_excluded():
+    stays = [_stay([{"diagnosis": "感染性休克", "time": datetime(2026, 7, 1)}]),
+             _stay([{"diagnosis": "脓毒性休克", "time": datetime(2026, 5, 31)}])]
     assert filter_cg_denominator_stays(stays, M_START, M_END) == []
 
 
+def test_history_hit_ignores_clinical_gate():
+    """新口径：诊断列表命中即入组，不要求 clinicalDiagnosis 命中。"""
+    stays = [_stay([{"diagnosis": "脓毒性休克", "time": datetime(2026, 6, 12)}],
+                   clinical="肺部感染;Ⅱ型呼吸衰竭")]
+    out = filter_cg_denominator_stays(stays, M_START, M_END)
+    assert len(out) == 1
+    assert out[0]["cg_diag_hit_time"] == datetime(2026, 6, 12)
+
+
 def test_old_confirm_keywords_only_not_included():
-    """clinicalDiagnosis/列表只有 脓毒血症/败血症 → 第一关不过，不进分母。"""
+    """列表只有 脓毒血症/败血症（旧确诊关键词）→ 不进新分母。"""
     stays = [_stay([{"diagnosis": "脓毒血症", "time": datetime(2026, 6, 12)}],
                    clinical="脓毒血症"),
              _stay([{"diagnosis": "败血症", "time": datetime(2026, 6, 12)}],
@@ -56,41 +73,34 @@ def test_old_confirm_keywords_only_not_included():
     assert filter_cg_denominator_stays(stays, M_START, M_END) == []
 
 
-def test_hit_time_outside_month_excluded():
-    """有诊断列表 → 照旧逻辑：月内无命中不入组（不回退入科时间）。"""
-    stays = [_stay([{"diagnosis": "感染性休克", "time": datetime(2026, 7, 1)}]),
-             _stay([{"diagnosis": "脓毒性休克", "time": datetime(2026, 5, 31)}])]
-    assert filter_cg_denominator_stays(stays, M_START, M_END) == []
-
-
 def test_no_history_falls_back_to_admission_month():
-    """无诊断列表 + clinicalDiagnosis 命中 → 按 icuAdmissionTime 归月。"""
-    # 入科在月内 → 入组，命中时间=入科时间，路径=fallback
+    """诊断列表无命中 + clinicalDiagnosis 命中 → 按 icuAdmissionTime 归月。"""
     stays = [_stay(None, admit=datetime(2026, 6, 10, 8))]
     out = filter_cg_denominator_stays(stays, M_START, M_END)
     assert len(out) == 1
     assert out[0]["cg_diag_hit_time"] == datetime(2026, 6, 10, 8)
     assert out[0]["cg_diag_path"] == "clinical_diagnosis_fallback"
     assert "脓毒性休克" in out[0]["cg_diag_text"]
-    # 入科在月外 → 不入本月分母（归入科月）
+    # 入科在月外 → 不入本月分母
     stays = [_stay([], admit=datetime(2026, 5, 20)),
              _stay(None, admit=datetime(2026, 7, 2))]
     assert filter_cg_denominator_stays(stays, M_START, M_END) == []
 
 
 def test_no_history_no_clinical_hit_excluded():
-    """无诊断列表且 clinicalDiagnosis 不命中 → 出局。"""
     stays = [_stay(None, clinical="肺部感染")]
     assert filter_cg_denominator_stays(stays, M_START, M_END) == []
 
 
-def test_earliest_hit_wins():
+def test_invalid_time_entries_skipped():
+    """time 缺失/非 datetime 的条目跳过，取有效最早命中。"""
     stays = [_stay([
-        {"diagnosis": "感染性休克", "time": datetime(2026, 6, 20)},
-        {"diagnosis": "脓毒性休克", "time": datetime(2026, 6, 3)},
+        {"diagnosis": "脓毒性休克", "time": None},
+        {"diagnosis": "脓毒性休克", "time": "2026-06-15"},
+        {"diagnosis": "感染性休克", "time": datetime(2026, 6, 8)},
     ])]
     out = filter_cg_denominator_stays(stays, M_START, M_END)
-    assert out[0]["cg_diag_hit_time"] == datetime(2026, 6, 3)
+    assert out[0]["cg_diag_hit_time"] == datetime(2026, 6, 8)
 
 
 def test_keywords_constant_is_exactly_two():
@@ -100,106 +110,171 @@ def test_keywords_constant_is_exactly_two():
 
 
 # ============================================================
-# 在科期间判定（不限入科后 1/3/6h）
+# 1/3/6h 窗口判定（诊断时间锚点，三窗独立）
 # ============================================================
 
 T0 = datetime(2026, 6, 10, 8)
-STAY_END = datetime(2026, 6, 17, 8)  # 在科 7 天
 
 
-def _ev(bg=None, sput=None, bc=None, abx=None):
-    return (bg or [], sput or [], bc or [], abx)
+def _ev(**kw):
+    base = {"lab_time": None, "lab_name": "", "abx_time": None,
+            "fluid_time": None, "vaso_time": None,
+            "lac3": None, "lac6": None, "bg_count_3h": 0, "cvp_time": None}
+    base.update(kw)
+    return base
 
 
-def _all_in_1h():
-    return _ev(bg=[T0 + timedelta(minutes=10)],
-               sput=[T0 + timedelta(minutes=15)],
-               bc=[T0 + timedelta(minutes=20)],
-               abx=T0 + timedelta(minutes=30))
+def _full_fast():
+    """全部 30 分钟内完成（含液体与升压药）→ 三窗全过。"""
+    return _ev(lab_time=T0 + timedelta(minutes=10), lab_name="ICU血气",
+               abx_time=T0 + timedelta(minutes=20),
+               fluid_time=T0 + timedelta(minutes=25),
+               vaso_time=T0 + timedelta(minutes=30))
 
 
-def test_all_four_and_two_bg_all_windows_pass():
-    bg, sput, bc, abx = _all_in_1h()
-    bg = bg + [T0 + timedelta(hours=2)]  # 复查血气（≥2 条）
-    r = evaluate_cg_windows(T0, STAY_END, bg, sput, bc, abx)
-    assert r["bundle_1h"]["finish"] is True
-    assert r["bundle_3h"]["finish"] is True
-    assert r["bundle_6h"]["finish"] is True
-    assert r["bundle_6h"]["reasons"] == []
+def test_all_within_1h_all_windows_pass():
+    r = evaluate_cg_windows(T0, _full_fast())
+    for n in (1, 3, 6):
+        assert r[f"bundle_{n}h"]["finish"] is True
+        assert r[f"bundle_{n}h"]["reasons"] == []
 
 
-def test_evidence_days_after_admission_still_counts():
-    """在科期间内、入科数天后的医嘱也算（不再限定 1/3/6h）。
-    1h/3h/6h 三窗口判定一致。"""
-    bg = [T0 + timedelta(minutes=10), T0 + timedelta(days=3)]   # 血气 2 条
-    sput = [T0 + timedelta(days=3, minutes=5)]                  # 痰培养第 3 天
-    bc = [T0 + timedelta(days=3, minutes=10)]                   # 血培养第 3 天
-    abx = T0 + timedelta(days=3, minutes=15)
-    r = evaluate_cg_windows(T0, STAY_END, bg, sput, bc, abx)
-    assert r["bundle_1h"]["finish"] is True
-    assert r["bundle_3h"]["finish"] is True
-    assert r["bundle_6h"]["finish"] is True
-    assert r["bundle_6h"]["blood_gas_count"] == 2
+def test_nested_window_cascade():
+    """≤1h 的时间证据自动满足 3h/6h 窗（嵌套窗口）。"""
+    r = evaluate_cg_windows(T0, _full_fast())
+    assert r["bundle_1h"]["a1"] is True and r["bundle_1h"]["b3"] is True
+    assert r["bundle_3h"]["step1"] is True and r["bundle_6h"]["step2"] is True
 
 
-def test_evidence_after_discharge_ignored():
-    """出科后的医嘱不算（窗口上界=出科时间）。"""
-    after = STAY_END + timedelta(days=1)
-    r = evaluate_cg_windows(T0, STAY_END, [after], [after], [after], after)
+def test_lab_at_2h_fails_1h_only():
+    ev = _full_fast()
+    ev["lab_time"] = T0 + timedelta(hours=2)
+    r = evaluate_cg_windows(T0, ev)
     assert r["bundle_1h"]["finish"] is False
-    assert R_BLOOD_GAS in r["bundle_1h"]["reasons"]
-    assert R_SPUTUM in r["bundle_1h"]["reasons"]
-    assert R_BLOOD_CULTURE in r["bundle_1h"]["reasons"]
+    assert R_EXAM_LATE in r["bundle_1h"]["reasons"]
+    assert r["bundle_3h"]["finish"] is True
+    assert r["bundle_6h"]["finish"] is True
+
+
+def test_lab_at_7h_fails_all_windows():
+    ev = _full_fast()
+    ev["lab_time"] = T0 + timedelta(hours=7)
+    r = evaluate_cg_windows(T0, ev)
+    for n in (1, 3, 6):
+        assert r[f"bundle_{n}h"]["finish"] is False
+        assert R_EXAM_LATE in r[f"bundle_{n}h"]["reasons"]
+
+
+def test_missing_lab_all_windows():
+    ev = _full_fast()
+    ev["lab_time"] = None
+    r = evaluate_cg_windows(T0, ev)
+    for n in (1, 3, 6):
+        assert R_EXAM_MISSING in r[f"bundle_{n}h"]["reasons"]
+
+
+def test_abx_missing_and_late():
+    ev = _full_fast()
+    ev["abx_time"] = None
+    r = evaluate_cg_windows(T0, ev)
     assert R_ANTIBIOTIC in r["bundle_1h"]["reasons"]
+    ev["abx_time"] = T0 + timedelta(hours=4)
+    r = evaluate_cg_windows(T0, ev)
+    assert r["bundle_1h"]["finish"] is False and R_AB_LATE in r["bundle_1h"]["reasons"]
+    assert r["bundle_3h"]["finish"] is False and R_AB_LATE in r["bundle_3h"]["reasons"]
+    assert r["bundle_6h"]["finish"] is True  # 4h ≤6h
 
 
-def test_6h_single_bg_fails_recheck_only():
-    bg, sput, bc, abx = _all_in_1h()  # 仅 1 条血气
-    r = evaluate_cg_windows(T0, STAY_END, bg, sput, bc, abx)
+def test_fluid_only_required_for_3h():
+    """复方氯化钠缺失 → 只打 3h；1h/6h 不受影响（6h 不累计 3h 液体项）。"""
+    ev = _full_fast()
+    ev["fluid_time"] = None
+    r = evaluate_cg_windows(T0, ev)
+    assert r["bundle_1h"]["finish"] is True
+    assert r["bundle_3h"]["finish"] is False
+    assert R_FLUID in r["bundle_3h"]["reasons"]
+    assert r["bundle_6h"]["finish"] is True
+
+
+def test_fluid_late_fails_3h():
+    ev = _full_fast()
+    ev["fluid_time"] = T0 + timedelta(hours=4)
+    r = evaluate_cg_windows(T0, ev)
+    assert r["bundle_3h"]["finish"] is False
+    assert R_FLUID in r["bundle_3h"]["reasons"]
+
+
+def test_lactate_gt2_requires_recheck_within_3h():
+    ev = _full_fast()
+    ev["lac3"] = 3.5
+    ev["lac6"] = 3.5
+    ev["bg_count_3h"] = 1  # 仅首条血气
+    r = evaluate_cg_windows(T0, ev)
+    assert r["bundle_1h"]["finish"] is True  # 乳酸条件不作用于 1h
+    assert r["bundle_3h"]["finish"] is False
+    assert R_RECHECK in r["bundle_3h"]["reasons"]
+    assert r["bundle_6h"]["finish"] is True  # 6h 不要求复查血气
+    # 血气 ≥2 次 → 3h 过
+    ev["bg_count_3h"] = 2
+    r = evaluate_cg_windows(T0, ev)
+    assert r["bundle_3h"]["finish"] is True
+
+
+def test_lactate_le2_no_recheck_needed():
+    ev = _full_fast()
+    ev["lac3"] = 1.5
+    ev["lac6"] = 1.5
+    ev["bg_count_3h"] = 1
+    r = evaluate_cg_windows(T0, ev)
+    assert r["bundle_3h"]["finish"] is True
+
+
+def test_lactate_gt4_requires_cvp_within_6h():
+    ev = _full_fast()
+    ev["lac3"] = 5.0
+    ev["lac6"] = 5.0
+    ev["bg_count_3h"] = 2
+    ev["cvp_time"] = None
+    r = evaluate_cg_windows(T0, ev)
+    assert r["bundle_3h"]["finish"] is True   # >4 不触发 3h 项
+    assert r["bundle_6h"]["finish"] is False
+    assert R_CVP in r["bundle_6h"]["reasons"]
+    ev["cvp_time"] = T0 + timedelta(hours=5)
+    r = evaluate_cg_windows(T0, ev)
+    assert r["bundle_6h"]["finish"] is True
+
+
+def test_vaso_only_required_for_6h():
+    ev = _full_fast()
+    ev["vaso_time"] = None
+    r = evaluate_cg_windows(T0, ev)
     assert r["bundle_1h"]["finish"] is True
     assert r["bundle_3h"]["finish"] is True
     assert r["bundle_6h"]["finish"] is False
-    assert r["bundle_6h"]["reasons"] == [R_RECHECK]
+    assert R_VASO in r["bundle_6h"]["reasons"]
 
 
-def test_missing_sputum_single_reason():
-    _, _, bc, abx = _all_in_1h()
-    bg = [T0 + timedelta(minutes=10), T0 + timedelta(hours=2)]
-    r = evaluate_cg_windows(T0, STAY_END, bg, [], bc, abx)
-    assert r["bundle_3h"]["finish"] is False
-    assert r["bundle_3h"]["reasons"] == [R_SPUTUM]
-    assert R_BLOOD_GAS not in r["bundle_3h"]["reasons"]
+def test_vaso_late_fails_6h():
+    ev = _full_fast()
+    ev["vaso_time"] = T0 + timedelta(hours=7)
+    r = evaluate_cg_windows(T0, ev)
+    assert r["bundle_6h"]["finish"] is False
+    assert R_VASO in r["bundle_6h"]["reasons"]
 
 
 def test_all_missing_reasons():
-    r = evaluate_cg_windows(T0, STAY_END, [], [], [], None)
+    r = evaluate_cg_windows(T0, _ev())
     for n in (1, 3, 6):
         assert r[f"bundle_{n}h"]["finish"] is False
-    assert r["bundle_1h"]["reasons"] == [R_BLOOD_GAS, R_SPUTUM,
-                                         R_BLOOD_CULTURE, R_ANTIBIOTIC]
-    assert R_RECHECK in r["bundle_6h"]["reasons"]
+    assert r["bundle_1h"]["reasons"] == [R_EXAM_MISSING, R_ANTIBIOTIC]
+    assert R_FLUID in r["bundle_3h"]["reasons"]
+    assert R_VASO in r["bundle_6h"]["reasons"]
 
 
-def test_stay_boundaries_inclusive():
-    """入科时刻与出科时刻均算命中（闭区间）。"""
-    r = evaluate_cg_windows(
-        T0,
-        STAY_END,
-        [T0, STAY_END],                 # 起点 + 出科端点（复查计 2 条）
-        [T0],                           # 恰在起点
-        [STAY_END],                     # 恰在出科端点
-        T0,                             # 起点
-    )
+def test_boundary_exactly_1h_counts():
+    """恰在 T0+1h（闭区间）算 1h 达标。"""
+    ev = _full_fast()
+    ev["lab_time"] = T0 + timedelta(hours=1)
+    ev["abx_time"] = T0 + timedelta(hours=1)
+    r = evaluate_cg_windows(T0, ev)
     assert r["bundle_1h"]["finish"] is True
-    assert r["bundle_3h"]["finish"] is True
-    assert r["bundle_6h"]["finish"] is True
-    assert r["bundle_6h"]["blood_gas_count"] == 2
-
-
-def test_evidence_before_t0_ignored():
-    before = T0 - timedelta(hours=1)
-    r = evaluate_cg_windows(T0, STAY_END, [before], [before], [before],
-                            T0 - timedelta(minutes=5))
-    assert r["bundle_1h"]["finish"] is False
-    assert R_BLOOD_GAS in r["bundle_1h"]["reasons"]
-    assert R_ANTIBIOTIC in r["bundle_1h"]["reasons"]

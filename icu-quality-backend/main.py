@@ -7,7 +7,7 @@ from pydantic import BaseModel
 from datetime import date, datetime, timedelta
 from tzutil import as_utc, fmt_bj, to_bj_naive, utc_day_start, utc_day_end_wide
 from ai_analyzer import analyze, get_all_ai_decisions, override_ai_decision, ensure_ai_cache_collection as ensure_ai_cache
-from db import assert_db_ready, get_open_bed_count, get_open_bed_days, get_occupied_bed_days, get_staff_count, get_icu04_apache_data, get_bundle_data, get_bundle_data_v2, judge_bundle_v3_for_patient, get_icu08_data, get_icu06_data, get_icu09_data, get_icu10_data, get_icu11_data, get_icu12_data, get_icu13_data, get_icu14_data, get_icu15_data, get_icu16_data, get_icu17_data, get_icu18_data, get_icu19_data, get_cauti_data, get_tri_tube_suspected_warnings, get_sepsis_alert_warnings, confirm_tri_tube_warning, get_dvt_prevention_patients, get_client, BED_DB_NAMES, get_patient_census, get_patient_census_detail, iter_bed_dbs, resolve_bundle_dc_pid, diagnosis_display_text
+from db import assert_db_ready, get_open_bed_count, get_open_bed_days, get_occupied_bed_days, get_staff_count, get_icu04_apache_data, get_bundle_data, get_bundle_data_v2, judge_bundle_v3_for_patient, get_icu08_data, get_icu06_data, get_icu09_data, get_icu10_data, get_icu11_data, get_icu12_data, get_icu13_data, get_icu14_data, get_icu15_data, get_icu16_data, get_icu17_data, get_icu18_data, get_icu19_data, get_cauti_data, ICU18_BRAIN_INJURY_ICD_PREFIXES, get_tri_tube_suspected_warnings, get_sepsis_alert_warnings, confirm_tri_tube_warning, get_dvt_prevention_patients, get_client, BED_DB_NAMES, get_patient_census, get_patient_census_detail, iter_bed_dbs, resolve_bundle_dc_pid, diagnosis_display_text
 import random
 import os
 import sys
@@ -245,7 +245,20 @@ def _cache_clear():
 
 DETAIL_CACHE_COLLECTION = "icu_indicator_detail_cache"
 # 缓存版本号：修改口径时 +1，旧条目自然失效
-CACHE_VERSION = 45  # ICU-07 补基础预防关键词（宣教/踝泵/抬高患肢等）+ 机械预防补列
+CACHE_VERSION = 48  # v48: _enrich_admission_discharge 修同 mrn 多次入科串行——
+                    #      patient 按 mrn 单值 lookup 互相覆盖，两次入科的明细行
+                    #      都拿到最后一条 stay 的入科类型/出科时间/主治/诊断；
+                    #      改 detail_id==patient._id → stay 级 icu_in_time 匹配 →
+                    #      单 stay 直用 的顺序；旧明细已存串行值，作废重算
+                    # v47: ICU-05 cg 明细补「数据源」溯源字段 evidence（来源集合+
+                    #      命中名称/值+取值字段 collectTime/startTime/authTime+
+                    #      各窗口 within），BundleDetail 展开行展示；旧明细无此字段作废
+                    # v46: ICU-05 cg 分子/分母重做（2026-12 诊断时间锚点）——
+                    #      分母=diagnosisHistoryList 最早命中归月（兜底 clinicalDiagnosis
+                    #      +入科归月），T0=最早诊断时间；检验取 VI_ICU_EXAM T0 后首条
+                    #      (collectTime→recvTime→authTime)；3h 加复方氯化钠+乳酸>2复查血气，
+                    #      6h 加去甲肾上腺/间羟胺+乳酸>4测CVP，三窗独立判定；旧明细作废
+                    #      ICU-07 补基础预防关键词（宣教/踝泵/抬高患肢等）+ 机械预防补列
                     #      随其后（行数据补 apache_total）；死亡按出科时间归属统计期
                     #      （11 月死亡不算入 10 月，SMR 分子/上报表 37/38 同步）；
                     #      旧明细无新字段且分子行集变化，作废重算
@@ -1195,7 +1208,8 @@ def _enrich_admission_discharge(items, dept_codes):
             mrns.add(str(mid))
     if not mrns:
         return items
-    lookup = {}
+    lookup = {}     # patient._id(str) → info（stay 精确匹配用）
+    by_key = {}     # mrn / hisPid → [info, ...]（同 mrn 多次入科多条 stay）
     for db_name in BED_DB_NAMES:
         try:
             db = get_client()[db_name]
@@ -1208,11 +1222,11 @@ def _enrich_admission_discharge(items, dept_codes):
                  "bedPhysician": 1, "icuAdmissionTime": 1, "icuDischargeTime": 1,
                  "clinicalDiagnosis": 1, "admissionDiagnosis": 1,
                  "dischargedDiagnosis": 1, "diagnosis": 1, "diagnosisHistoryList": 1,
-                 "gender": 1, "birthday": 1,
-                 "_id": 0}
+                 "gender": 1, "birthday": 1}
             )
             for d in cursor:
                 info = {
+                    "_id": str(d.get("_id", "")),
                     "admission_type": d.get("admissionType", ""),
                     "discharge_type": d.get("dischargedType", ""),
                     "bed_physician": (d.get("bedPhysician") or "").strip(),
@@ -1222,16 +1236,34 @@ def _enrich_admission_discharge(items, dept_codes):
                     "gender": d.get("gender", ""),
                     "age": _age_at_birthday(d.get("birthday"), d.get("icuAdmissionTime")),
                 }
+                if info["_id"]:
+                    lookup[info["_id"]] = info
                 for key in ("mrn", "hisPid"):
                     if d.get(key):
-                        lookup[str(d[key])] = info
+                        by_key.setdefault(str(d[key]), []).append(info)
             if lookup:
                 break
         except Exception:
             continue
     for it in items:
         mid = it.get("mrn") or it.get("patient_id") or it.get("hisPid") or ""
-        info = lookup.get(str(mid), {})
+        # fix: 同 mrn 多次入科 = patient 多条文档，按 mrn 单值 lookup 会互相覆盖
+        # （两行明细都拿到最后一条 stay 的入科类型/出科时间/主治）。
+        # 匹配顺序：① detail_id == patient._id（stay 精确命中）
+        #           ② 行内 stay 级 icu_in_time 与文档入科时间一致
+        #           ③ 仅一条 stay 直接用；多条无从区分时退回最后一条（旧行为）
+        info = {}
+        did = str(it.get("detail_id") or "")
+        if did and did in lookup:
+            info = lookup[did]
+        else:
+            cands = by_key.get(str(mid), [])
+            if len(cands) == 1:
+                info = cands[0]
+            elif cands:
+                tin = (it.get("icu_in_time") or "").strip()
+                hit = next((c for c in cands if tin and c.get("icu_in_time") == tin), None)
+                info = hit or cands[-1]
         # admission_type/discharge_type：分支已带事件级值（ICU-05 v3、ICU-15 按事件过滤「转出」）
         # 时不覆盖——同 mrn 多条在科记录时 mrn 查找可能命中别的 stay
         it["admission_type"] = it.get("admission_type") or info.get("admission_type", "")
@@ -1578,6 +1610,19 @@ def query_detail(code: str, period: str, part: str, icu_unit: str = "all", end_d
             }
 
         # 构建 v3 字段的完整映射
+        def _fmt_evidence(ev):
+            """数据源溯源：datetime → 北京串，其余原样（None 保持 None）。"""
+            if not isinstance(ev, dict):
+                return None
+            out = {}
+            for k, v in ev.items():
+                if isinstance(v, dict):
+                    out[k] = {kk: (fmt_bj(vv) if isinstance(vv, datetime) else vv)
+                              for kk, vv in v.items()}
+                else:
+                    out[k] = fmt_bj(v) if isinstance(v, datetime) else v
+            return out
+
         def _build_v3_dict(v3, window):
             if not v3 or not isinstance(v3, dict):
                 return {}
@@ -1645,6 +1690,8 @@ def query_detail(code: str, period: str, part: str, icu_unit: str = "all", end_d
                 # 血管活性药
                 "vaso_name": v3.get("vaso_name", ""),
                 "vaso_start_time": fmt_bj(v3.get("vaso_start_time")),
+                # 数据源溯源（cg 诊断时间锚点口径：命中数据源+取值字段+窗口命中）
+                "evidence": _fmt_evidence(v3.get("evidence")),
                 # 原因
                 "reason": primary_reason,
                 "reason_codes": bundle_reasons or ([gate_reason] if gate_reason else []),
@@ -3407,13 +3454,18 @@ def indicator_detail(code: str, period: str, part: str, icu_unit: str = "all", e
     # 分项小计（ICU-11：原有/新入 Σ预计病死率），随 result 下发给详情弹窗
     extra = None
     if code.startswith("ICU-05") and part == "denominator":
+        _win_key = (f"bundle_{code.split('-')[2]}h"
+                    if code.startswith("ICU-05-") else "")
+
         def _agg_reasons(patients):
             done = failed = uncertain = 0
             failed_ctr, uncertain_ctr = {}, {}
             for p in patients:
                 v3 = p.get("v3") or {}
-                codes = v3.get("reason_codes") or []
-                fin = v3.get("finish")
+                # 原因在该窗口嵌套 dict（顶层无 reason_codes），窗口缺失回退顶层
+                bundle = (v3.get(_win_key) if _win_key else None) or {}
+                codes = bundle.get("reasons") or v3.get("reason_codes") or []
+                fin = bundle.get("finish", v3.get("finish"))
                 if fin is True:
                     done += 1
                     continue
@@ -3469,20 +3521,28 @@ def indicator_detail(code: str, period: str, part: str, icu_unit: str = "all", e
         from config.bundle_rules import BUNDLE_HOSPITAL_VARIANT
         h = code.split("-")[2]
         if BUNDLE_HOSPITAL_VARIANT == "cg":
-            # cg 简化口径文案（2026-10）
+            # cg 诊断时间锚点口径文案（2026-12）
             if part == "numerator":
-                source_desc = (f"分子：在科期间（入 ICU 至出 ICU）完成四项 — "
-                               "①查血气（医嘱含 ICU血气）②开痰培养（含 细菌培养）"
-                               "③开血培养（含 血培养鉴定）④抗生素执行；"
-                               "不限入科后 1/3/6 小时，做过即可（1h/3h/6h 判定一致）；"
-                               + ("另需在科期间 ICU血气 ≥2 次（复查血气）" if h == "6h"
-                                  else "四项无先后顺序要求"))
+                extras = {
+                    "1h": "1h 窗 = 检验≤1h ∧ 抗生素≤1h",
+                    "3h": ("3h 窗 = 检验≤3h ∧ 抗生素≤3h ∧ 复方氯化钠≤3h"
+                           " ∧（乳酸>2 → 3h内血气≥2次复查）"),
+                    "6h": ("6h 窗 = 检验≤6h ∧ 抗生素≤6h ∧ 去甲肾上腺/间羟胺≤6h"
+                           " ∧（乳酸>4 → 6h内CVP非空）"),
+                }[h]
+                source_desc = (
+                    f"分子：以最早诊断时间为 T0 判 {h} 窗 — "
+                    "检验取 VI_ICU_EXAM（名含 血气/细菌培养/血培养）T0 后首条，"
+                    "时间=采集(缺则接收/审核)；抗生素/复方氯化钠/升压药取 drugExe "
+                    "T0 后首条执行时间；三窗各自独立判定，时间证据≤1h 则 3h/6h 窗自然满足。"
+                    + extras)
             else:
-                source_desc = ("分母：统计月内 ICU 在科（入出科与当月有交集），且当前诊断 "
-                               "patient.clinicalDiagnosis 含「脓毒性休克/感染性休克」的在科人次；"
-                               "按月归属：有诊断列表 diagnosisHistoryList 的取诊断时间落在当月的条目，"
-                               "无诊断列表的按 icuAdmissionTime（入 ICU 时间）归月；"
-                               "无器官障碍/感染证据/休克确认门控；T0 = icuAdmissionTime")
+                source_desc = (
+                    "分母：patient.diagnosisHistoryList 含「脓毒性休克/感染性休克」"
+                    "的在科人次，取最早一次诊断时间归月（最早诊断在当月才入组，"
+                    "与在科重叠月无关）；诊断列表无命中时兜底 clinicalDiagnosis "
+                    "命中按 icuAdmissionTime 归月；无器官障碍/感染证据/休克确认门控；"
+                    "T0 = 最早诊断命中时间")
         else:
             # 人话文案（#设计: 替换原 V3/K1/A1/B3 技术黑话）
             if part == "numerator":
@@ -3590,6 +3650,9 @@ def indicator_detail(code: str, period: str, part: str, icu_unit: str = "all", e
         "source_desc": source_desc,
         "all_patients": items,
     }
+    if code == "ICU-18":
+        # 分母 ICD 清单随明细下发，前端展开展示（与 db.py 前缀集合单一来源）
+        result["icd_list"] = sorted(ICU18_BRAIN_INJURY_ICD_PREFIXES)
     if reason_summary is not None:
         result["reason_summary"] = reason_summary
     if extra is not None:

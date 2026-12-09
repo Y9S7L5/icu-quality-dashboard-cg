@@ -59,6 +59,19 @@
       <span v-if="exportError" class="export-error">{{ exportError }}</span>
     </div>
 
+    <!-- ICU-18：分母 ICD 编码清单（后端随明细下发，可展开/收起） -->
+    <div v-if="activeData.icd_list?.length" class="icd-strip">
+      <button class="icd-toggle" @click="icdOpen = !icdOpen">
+        <span class="tag">ICD清单</span>
+        <span>急性脑损伤编码前缀 {{ activeData.icd_list.length }} 条 · 点击{{ icdOpen ? '收起' : '展开' }}</span>
+        <i class="icd-arrow" :class="{ open: icdOpen }">▾</i>
+      </button>
+      <div v-if="icdOpen" class="icd-chips">
+        <code v-for="c in activeData.icd_list" :key="c">{{ c }}</code>
+        <p class="icd-hint">前缀命中：类目码覆盖其下全部亚目（如 S06 命中 S06.700X004）；亚目码只命中自身前缀（如 K72.903 命中 K72.903x）。完整分组说明见「指标口径说明」。</p>
+      </div>
+    </div>
+
     <!-- ICU-11：Σ预计病死率 按 原有/新入 分项（= 上报表 45.1 / 45.2 同口径） -->
     <div v-if="extraStat && extraStat.total_count > 0" class="stat-strip">
       <span class="ss-title">{{ extraStat.label }}</span>
@@ -482,6 +495,7 @@ const windowHour = computed(() => {
 
 // ── 导出逻辑 ──
 const exporting = ref(false);
+const icdOpen = ref(false); // ICU-18 ICD 编码清单展开/收起
 const exportError = ref('');
 const exportProgress = ref('');
 
@@ -563,6 +577,28 @@ const rowClass = (p) => {
 .export-progress { color:var(--text-sub); }
 .export-error { color:var(--danger); }
 .excl-count { color:var(--warn); font-weight:600; font-size:13px; }
+
+/* ── ICU-18：分母 ICD 编码清单（口径行下方可展开） ── */
+.icd-strip { margin:0 0 14px; }
+.icd-toggle {
+  display:flex; align-items:center; gap:8px; width:100%;
+  background:var(--bg-surface); border:1px solid var(--border); border-radius:6px;
+  padding:8px 12px; cursor:pointer; font-size:12px; color:var(--text-sub); text-align:left;
+}
+.icd-toggle:hover { border-color:var(--brand); color:var(--brand); }
+.icd-arrow { margin-left:auto; font-style:normal; transition:transform .15s; }
+.icd-arrow.open { transform:rotate(180deg); }
+.icd-chips {
+  display:flex; flex-wrap:wrap; gap:6px; align-items:center;
+  margin-top:8px; padding:10px 12px;
+  background:var(--bg-subtle); border:1px solid var(--border); border-radius:6px;
+}
+.icd-chips code {
+  font-family:ui-monospace, Consolas, monospace; font-size:12px; font-weight:700;
+  color:var(--brand); background:var(--brand-weak); border:1px solid rgba(30,94,184,0.18);
+  border-radius:4px; padding:1px 7px;
+}
+.icd-hint { flex-basis:100%; margin:4px 0 0; color:var(--text-faint); font-size:11px; line-height:1.7; }
 
 /* ── ICU-11：Σ预计病死率 按 原有/新入 分项小计（口径行下方常驻） ── */
 .stat-strip {

@@ -76,6 +76,22 @@
         </div>
       </div>
 
+      <div v-if="active.icdList?.length" class="detail-section">
+        <h3>ICD 编码清单</h3>
+        <div class="icd-groups">
+          <div v-for="g in active.icdList" :key="g.group" class="icd-group">
+            <strong>{{ g.group }}</strong>
+            <div class="icd-rows">
+              <div v-for="item in g.items" :key="item[0]" class="icd-row">
+                <code>{{ item[0] }}</code>
+                <span>{{ item[1] }}</span>
+              </div>
+            </div>
+          </div>
+        </div>
+        <p v-if="active.icdNote" class="icd-note">{{ active.icdNote }}</p>
+      </div>
+
       <div v-if="active.steps?.length" class="detail-section">
         <h3>系统判定步骤</h3>
         <ol>
@@ -152,6 +168,16 @@ article p { margin:0; color:var(--text-body); font-size:var(--fs-label); line-he
 .branch-card { background:var(--bg-subtle); border:1px solid var(--border); border-radius:var(--radius-sm); padding:11px 12px; }
 .branch-card strong { display:block; color:var(--text-title); font-size:var(--fs-label); margin-bottom:5px; }
 .branch-card p { margin:0; color:var(--text-sub); font-size:var(--fs-label); line-height:1.65; }
+.icd-groups { display:grid; grid-template-columns:1fr 1fr; gap:10px; }
+.icd-group { background:var(--bg-subtle); border:1px solid var(--border); border-radius:var(--radius-sm); padding:11px 12px; }
+.icd-group > strong { display:block; color:var(--text-title); font-size:var(--fs-label); margin-bottom:7px; }
+.icd-rows { display:grid; gap:4px; }
+.icd-row { display:flex; gap:10px; align-items:baseline; }
+.icd-row code { flex-shrink:0; min-width:74px; font-family:ui-monospace, Consolas, monospace; font-size:var(--fs-caption);
+  font-weight:700; color:var(--brand); background:var(--brand-weak); border:1px solid rgba(30,94,184,0.18);
+  border-radius:4px; padding:1px 6px; text-align:center; }
+.icd-row span { color:var(--text-sub); font-size:var(--fs-label); line-height:1.6; }
+.icd-note { margin:10px 0 0; color:var(--text-faint); font-size:var(--fs-caption); line-height:1.7; }
 ol, ul { margin:0; padding-left:20px; color:var(--text-body); font-size:var(--fs-label); line-height:1.8; }
 li + li { margin-top:4px; }
 .note { margin-top:12px; color:var(--text-faint); font-size:var(--fs-caption); line-height:1.7; background:var(--bg-subtle);
@@ -161,5 +187,6 @@ li + li { margin-top:4px; }
   .guide-nav { border-right:0; border-bottom:1px solid var(--border); padding-right:0; padding-bottom:10px; max-height:220px; }
   .info-grid { grid-template-columns:1fr; }
   .branch-grid { grid-template-columns:1fr; }
+  .icd-groups { grid-template-columns:1fr; }
 }
 </style>
