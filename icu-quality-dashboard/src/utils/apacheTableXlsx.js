@@ -3,8 +3,8 @@
  *
  * 版式按纸质评分表（用户截图）：标题行 / 时间范围行 / 表头
  * （类别·住院号·姓名·性别·年龄·入院/转科时间·医生·评分·诊断）/
- * 分母明细行（按入科时间升序）/ 分段汇总（APACHEII 分段例数 + 未评分例数）。
- * 不含制表人/打印时间。
+ * 分母明细行（先按入院/转科分组，组内按入科时间升序）/
+ * 分段汇总（APACHEII 分段例数 + 未评分例数）。不含制表人/打印时间。
  *
  * 数据源 = ICU-04-01 分母明细（与详情弹窗同一份输出，含 enrich 补的
  * gender/age/admission_type/bed_physician/diagnosis），跨月查询逐月成行
@@ -194,8 +194,11 @@ function buildSheet(rows, period, endPeriod) {
   xmlRows.push(`<row r="3">`
     + COLS.map((c, i) => textCell(`${COL_LETTERS[i]}3`, 1, c.header)).join('')
     + `</row>`);
-  // 数据行：按入科时间升序（同一格式字符串，字典序 = 时间序）
+  // 数据行：先按入院/转科分组，组内按入科时间升序
   const sorted = [...rows].sort((a, b) => {
+    const catA = categoryOf(a);
+    const catB = categoryOf(b);
+    if (catA !== catB) return catA < catB ? -1 : 1;
     const ta = String(a.icu_in_time || a.admit_time || '');
     const tb = String(b.icu_in_time || b.admit_time || '');
     return ta < tb ? -1 : ta > tb ? 1 : 0;
