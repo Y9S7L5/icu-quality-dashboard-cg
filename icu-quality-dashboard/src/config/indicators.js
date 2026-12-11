@@ -220,14 +220,14 @@ export const INDICATORS = [
   },
   {
     code: 'ICU-18', displayCode: 'ICU-19', name: '急性脑损伤意识评估率', type: 'ratio', unit: '%',
-    numerator: '完成意识评估患者数(有APACHEⅡ评分即视为已评估GCS，不限评估时间)', denominator: 'ICD编码清单判定的急性脑损伤患者总数',
+    numerator: '完成意识评估患者数(有APACHEⅡ评分即视为已评估GCS，不限评估时间)', denominator: '同期在科急性脑损伤患者总数(ICD清单命中,人次)',
     multiplier: 100, direction: 'higher_better',
     thresholds: { good: [90, 100], warn: [70, 100] },
     meaning: '反映脑损伤患者评估规范性', chart: 'gauge',
   },
   {
     code: 'ICU-19', displayCode: 'ICU-20', name: '48h内肠内营养启动率', type: 'ratio', unit: '%',
-    numerator: '48h内启动EN患者数', denominator: '入住>48h患者总数',
+    numerator: '48h内启动EN患者数', denominator: '同期在科停留>48h患者总数(人次)',
     multiplier: 100, direction: 'higher_better',
     thresholds: { good: [80, 100], warn: [60, 100] },
     meaning: '反映营养治疗规范性', chart: 'gauge',

@@ -5634,8 +5634,11 @@ def _apply_icu18_assessments(db, den_by_pid: dict, end_dt_wide):
 def get_icu18_data(dept_codes: list, start_date: str, end_date: str) -> dict:
     """
     ICU-18: acute brain injury consciousness assessment rate.
-    Denominator: patient diagnosis ICD codes prefix-hitting the hospital list
-    ICU18_BRAIN_INJURY_ICD_PREFIXES（2026-10 院方口径：只按诊断 ICD 判定）。
+    Denominator（2026-12 口径：同期在科 census，人次）：统计期内在科记录
+    （icuAdmissionTime <= 期末 且 icuDischargeTime >= 期初 / null / 不存在，
+    与 get_icu_denominator_stays 同条件，inline 查询以保留本函数的投影与同库循环）
+    中，患者诊断 ICD 命中院方清单 ICU18_BRAIN_INJURY_ICD_PREFIXES 者
+    （2026-10 院方口径：只按诊断 ICD 判定）。
     Numerator: denominator patients with any valid apacheII score
     —— 有 APACHE 评分即视为已完成意识(GCS)评估，不限评估时间（2026-11 口径）。
     """
@@ -5660,7 +5663,13 @@ def get_icu18_data(dept_codes: list, start_date: str, end_date: str) -> dict:
                 {
                     "deptCode": {"$in": dept_codes},
                     "status": {"$ne": "invalid"},
-                    "icuAdmissionTime": {"$gte": start_dt, "$lte": end_dt_wide},
+                    # 同期在科（census）：入科 <= 期末，且出科 >= 期初或未出科
+                    "icuAdmissionTime": {"$lte": end_dt_wide},
+                    "$or": [
+                        {"icuDischargeTime": {"$gte": start_dt}},
+                        {"icuDischargeTime": None},
+                        {"icuDischargeTime": {"$exists": False}},
+                    ],
                 },
                 {
                     "_id": 1, "hisPid": 1, "mrn": 1, "name": 1, "deptCode": 1,
@@ -5925,8 +5934,33 @@ def _resolve_en_start_from_drugexe(db, pids: list, start_dt, end_dt_wide) -> dic
     return result
 
 
+def _en_within_48h(admit, en_start) -> bool:
+    """EN 启动是否落在 [入科, 入科+48h] 窗内（含端点）。
+
+    下界 admit 不可少：入科前的 EN 记录（如病房带入）不算本次在科 48h 内启动。
+    """
+    from datetime import timedelta
+    return bool(admit and en_start and admit <= en_start <= admit + timedelta(hours=48))
+
+
+def _stay_gt_48h(admit, stay_end) -> bool:
+    """ICU 停留是否严格超过 48h（恰 48h 不算，与旧口径 <=48h 排除一致）。"""
+    return bool(
+        admit and stay_end and stay_end > admit
+        and (stay_end - admit).total_seconds() > 48 * 3600
+    )
+
+
 def get_icu19_data(dept_codes: list, start_date: str, end_date: str) -> dict:
-    """ICU-19: 48h 内肠内营养(EN)启动率。"""
+    """
+    ICU-19: 48h 内肠内营养(EN)启动率。
+
+    分母（2026-12 口径：同期在科 census，人次）：统计期内在科记录
+    （icuAdmissionTime <= 期末 且 icuDischargeTime >= 期初 / null / 不存在，
+    与 get_icu_denominator_stays 同条件，inline 查询以保留本函数的投影与同库循环）
+    中 ICU 停留严格 > 48h 者（短停留排除保留）。
+    分子：入科 48h 窗内有可确认 EN 启动记录者。
+    """
     from datetime import datetime as dt, timedelta
 
     start_dt = utc_day_start(start_date)
@@ -5940,7 +5974,13 @@ def get_icu19_data(dept_codes: list, start_date: str, end_date: str) -> dict:
                 {
                     "deptCode": {"$in": dept_codes},
                     "status": {"$ne": "invalid"},
-                    "icuAdmissionTime": {"$gte": start_dt, "$lte": end_dt_wide},
+                    # 同期在科（census）：入科 <= 期末，且出科 >= 期初或未出科
+                    "icuAdmissionTime": {"$lte": end_dt_wide},
+                    "$or": [
+                        {"icuDischargeTime": {"$gte": start_dt}},
+                        {"icuDischargeTime": None},
+                        {"icuDischargeTime": {"$exists": False}},
+                    ],
                 },
                 {
                     "_id": 1, "hisPid": 1, "mrn": 1, "name": 1, "deptCode": 1,
@@ -5959,9 +5999,8 @@ def get_icu19_data(dept_codes: list, start_date: str, end_date: str) -> dict:
                 if not admit:
                     continue
                 stay_end = p.get("icuDischargeTime") or p.get("dischargeTime") or min(dt.utcnow(), end_dt_wide)
-                if stay_end < admit:
-                    continue
-                if (stay_end - admit).total_seconds() <= 48 * 3600:
+                # 停留 > 48h 才入分母（含 stay_end < admit 的脏数据排除）
+                if not _stay_gt_48h(admit, stay_end):
                     continue
                 p["_pid"] = pid
                 p["_stay_end"] = stay_end
@@ -5971,18 +6010,26 @@ def get_icu19_data(dept_codes: list, start_date: str, end_date: str) -> dict:
             if not den_patients:
                 break
 
+            # EN 事件窗：下界 = 队列最早入科（原有患者的 48h 窗在期初之前也要命中）；
+            # 上界 = 期末 + 48h（最后一天入科者的 48h 窗跨期，否则被误判「未启动」）
+            en_lower = min(p["icuAdmissionTime"] for p in pat_by_pid.values())
+            en_upper = end_dt_wide + timedelta(hours=48)
             pids = list(pat_by_pid.keys())
-            bedside_starts = _resolve_en_start_from_bedside(db, pids, start_dt, end_dt_wide)
-            drug_starts = _resolve_en_start_from_drugexe(db, pids, start_dt, end_dt_wide)
+            bedside_starts = _resolve_en_start_from_bedside(db, pids, en_lower, en_upper)
+            drug_starts = _resolve_en_start_from_drugexe(db, pids, en_lower, en_upper)
 
             den_items = []
             num_items = []
             for pid, p in pat_by_pid.items():
                 admit = p.get("icuAdmissionTime")
-                candidates = [ev for ev in (bedside_starts.get(pid), drug_starts.get(pid)) if ev]
+                # 只认本次入科之后的 EN 记录（入科前的病房带入不算）
+                candidates = [
+                    ev for ev in (bedside_starts.get(pid), drug_starts.get(pid))
+                    if ev and ev["time"] >= admit
+                ]
                 ev = min(candidates, key=lambda x: x["time"]) if candidates else None
                 en_start = ev.get("time") if ev else None
-                within_48h = bool(en_start and en_start - admit <= timedelta(hours=48))
+                within_48h = _en_within_48h(admit, en_start)
                 contraindications = _contraindication_evidence(p)
                 item = {
                     "pid": pid,

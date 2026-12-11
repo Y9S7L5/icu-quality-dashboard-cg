@@ -206,6 +206,7 @@ function resolveCol5Header(code, part) {
 const TYPE_TAG_CODES = [
   'ICU-04-01', 'ICU-04-02', 'ICU-04-03', 'ICU-04-04', 'ICU-04-05',
   'ICU-04-06', 'ICU-04-07', 'ICU-07', 'ICU-09', 'ICU-10', 'ICU-11',
+  'ICU-18', 'ICU-19',
 ]
 
 // 分母状态列表头：评估/评分类 → 评估状态(未评/已评)；DVT → 预防状态(未预防/已预防)
@@ -524,6 +525,7 @@ function buildColumnsBase(code, part, opts = {}) {
       }},
       COL_DISCHARGE_TYPE,
       COL_DISCHARGE_TIME,
+      { header: '患者类型', get: (p) => fmtText(p.patient_type || '/') },
       COL_PHYSICIAN,
     ]
   }
@@ -574,6 +576,7 @@ function buildColumnsBase(code, part, opts = {}) {
       { header: d.evidenceHeader, get: d.evidenceGet },
       COL_DISCHARGE_TYPE,
       COL_DISCHARGE_TIME,
+      { header: '患者类型',       get: (p) => fmtText(p.patient_type || '/') },
       COL_PHYSICIAN,
       { header: '判定说明',       get: (p) => fmtText(p.basis || '/') },
     ]

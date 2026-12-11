@@ -245,7 +245,16 @@ def _cache_clear():
 
 DETAIL_CACHE_COLLECTION = "icu_indicator_detail_cache"
 # 缓存版本号：修改口径时 +1，旧条目自然失效
-CACHE_VERSION = 48  # v48: _enrich_admission_discharge 修同 mrn 多次入科串行——
+CACHE_VERSION = 49  # v49: ICU-18/ICU-19 分母改「同期在科 census 口径」（2026-12，人次）——
+                    #      分母队列 = 入科<=期末 且 (出科>=期初 or 未出科)，与
+                    #      ICU-04/07/09/10/11 同队列，一次入科计一人次；
+                    #      ICU-18 再交 ICD 急性脑损伤清单命中；ICU-19 再保留
+                    #      「停留>48h」排除；ICU-19 EN 事件查询下界改队列最早入科
+                    #      （原有患者 48h 窗在期前也要命中）、within_48h 补
+                    #      admit<=en_start 下界、事件查询上界延至期末+48h（跨期末入科者）；
+                    #      两指标明细补「患者类型(原有/新入)」列，ICU-18 分母行补
+                    #      eval_status；旧明细作废
+                    # v48: _enrich_admission_discharge 修同 mrn 多次入科串行——
                     #      patient 按 mrn 单值 lookup 互相覆盖，两次入科的明细行
                     #      都拿到最后一条 stay 的入科类型/出科时间/主治/诊断；
                     #      改 detail_id==patient._id → stay 级 icu_in_time 匹配 →
@@ -750,8 +759,8 @@ SOURCE_DESC = {
     "ICU-15": {"numerator": "转出ICU后48小时内再次因同一/新发病情收治入ICU的患者数", "denominator": "同期转出ICU（出科类型=转出，不含出院/死亡）的患者总人数"},
     "ICU-16": {"numerator": "新发生呼吸机相关性肺炎(VAP)的例次数", "denominator": "有创呼吸机累计使用总天数"},
     "ICU-17": {"numerator": "新发生中心导管相关血流感染(CRBSI)的例次数", "denominator": "中心血管导管患者-导管日：同一患者同一日存在≥1根中心静脉导管/PICC/中心静脉透析或CRRT通路计1日；动脉导管、PICCO、中长导管等非中心导管不计入；置管日与拔管日均按占用日历日计入"},
-    "ICU-18": {"numerator": "有APACHEⅡ评分(视为已行意识评估GCS)的急性脑损伤患者数", "denominator": "同期收治的急性脑损伤(ICD编码清单命中)患者总数"},
-    "ICU-19": {"numerator": "入科48小时内启动肠内营养(EN)支持的患者数", "denominator": "同期入住ICU时间超过48小时的患者总数"},
+    "ICU-18": {"numerator": "有APACHEⅡ评分(视为已行意识评估GCS)的急性脑损伤患者数", "denominator": "同期在科的急性脑损伤(ICD编码清单命中)患者总数（人次口径，一次入科一人次）"},
+    "ICU-19": {"numerator": "入科48小时内启动肠内营养(EN)支持的患者数", "denominator": "同期在科且ICU停留超过48小时的患者总数（人次口径，一次入科一人次）"},
     "CAUTI": {"numerator": "新发生尿管相关感染(CAUTI)的例次数", "denominator": "导尿管留置累计使用总天数"},
 }
 
@@ -2128,6 +2137,8 @@ def query_detail(code: str, period: str, part: str, icu_unit: str = "all", end_d
                 "evidence": p.get("evidence", ""),
                 "ai_confidence": p.get("ai_confidence", ""),
                 "assessed": assessed_text,
+                "eval_status": "已评" if p.get("assessed") else "未评",
+                "patient_type": "原有" if admit_time and admit_time < start_dt else "新入",
                 "firstAssessTime": assess_text,
                 "assessSource": p.get("assess_source", ""),
                 "basis": f"{p.get('den_source', '')}: {p.get('evidence', '')}",
@@ -2186,6 +2197,7 @@ def query_detail(code: str, period: str, part: str, icu_unit: str = "all", end_d
                 "enDrug": p.get("drug_name", ""),
                 "contraindication": contraindication,
                 "windowResult": window_text,
+                "patient_type": "原有" if admit_time and admit_time < start_dt else "新入",
                 "basis": basis,
                 "value": 1 if p.get("within_48h") else 0,
             })
@@ -3626,9 +3638,9 @@ def indicator_detail(code: str, period: str, part: str, icu_unit: str = "all", e
             else "分母：统计期内气管插管/气插管/气切套管拔管记录，已排除 replace=true 换管"
     elif code == "ICU-19":
         source_desc = (
-            "分子：入住ICU超过48小时患者中，入科48小时内启动肠内营养(EN)者；优先取护理评估，其次营养医嘱和医嘱名称兜底"
+            "分子：分母患者中入科48小时内启动肠内营养(EN)者；优先取护理评估，其次营养医嘱和医嘱名称兜底"
             if part == "numerator"
-            else "分母：同期入住ICU时间超过48小时的患者；EN禁忌证仅标注留痕，不自动剔除"
+            else "分母：同期在科（入科<=期末，出科>=期初或未出科）且ICU停留超过48小时的患者（人次口径）；EN禁忌证仅标注留痕，不自动剔除"
         )
     elif code == "ICU-00":
         part_labels = {

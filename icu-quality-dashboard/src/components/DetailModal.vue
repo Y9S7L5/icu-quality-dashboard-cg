@@ -394,16 +394,19 @@ const canExclude = computed(() => EXCLUSION_SUPPORTED_CODES.includes(props.data?
 const excludedCount = computed(() => (activeData.value?.patients || []).filter(p => p.excluded).length);
 const patientTypeFilter = ref('');
 // 分母 = 同期ICU患者总数（人次口径）的指标：分子/分母明细都提供 原有/新入/出科/未评 筛选
-const TYPE_FILTER_CODES = ['ICU-00', 'ICU-04-01', 'ICU-04-02', 'ICU-04-03', 'ICU-04-04', 'ICU-04-05', 'ICU-04-06', 'ICU-04-07', 'ICU-07', 'ICU-09', 'ICU-10', 'ICU-11'];
+const TYPE_FILTER_CODES = ['ICU-00', 'ICU-04-01', 'ICU-04-02', 'ICU-04-03', 'ICU-04-04', 'ICU-04-05', 'ICU-04-06', 'ICU-04-07', 'ICU-07', 'ICU-09', 'ICU-10', 'ICU-11', 'ICU-18', 'ICU-19'];
 const hasPatientType = computed(() => TYPE_FILTER_CODES.includes(activeData.value?.code));
-// 「未评」仅分母维度（ICU-07 是 DVT，标签 未预防；ICU-00 无评估语义）
+// 「未评」仅分母维度（ICU-07 是 DVT，标签 未预防；ICU-00 无评估语义；
+// ICU-19 是 EN 启动，无评估语义——否则「未评」筛出空表）
 const evalFilterLabel = computed(() => activeData.value?.code === 'ICU-07' ? '未预防' : '未评');
 const showEvalFilter = computed(() =>
-  hasPatientType.value && curPart.value === 'denominator' && activeData.value?.code !== 'ICU-00');
+  hasPatientType.value && curPart.value === 'denominator'
+  && !['ICU-00', 'ICU-19'].includes(activeData.value?.code));
 const hasDischarged = (v) => !!v && v !== '/' && v !== '-';
 function matchTypeFilter(p, f) {
   if (!f) return true;
-  if (f === '出科') return hasDischarged(p.discharge_time);
+  // 出科用 enrich 补的 icu_out_time：discharge_time 槽位在 18/19 装的是评估/EN 时间
+  if (f === '出科') return hasDischarged(p.icu_out_time ?? p.discharge_time);
   if (f === '未评' || f === '未预防') return p.eval_status === f;
   return p.patient_type === f;
 }
