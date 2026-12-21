@@ -79,6 +79,8 @@ export const REASON_MAP = {
   'FLUID_MISSING': '3h内未用复方氯化钠',
   'VASO_MISSING': '6h内未用去甲肾上腺/间羟胺',
   'CVP_MISSING': '6h内未测中心静脉压(CVP)',
+  /* 完成级联：1h 未完成 → 3h/6h 自动未完成（根因在 cascade_reasons） */
+  'H1_NOT_MET': '1h未完成（级联至本窗口）',
 }
 
 /* gate 级原因（未进判定，非数据缺失） —— 与 finish=None 的"数据缺失"区分开 */

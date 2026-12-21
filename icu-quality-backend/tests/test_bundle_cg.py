@@ -7,7 +7,7 @@ from scoring.bundle_cg import (
     filter_cg_denominator_stays,
     evaluate_cg_windows,
     R_EXAM_MISSING, R_EXAM_LATE, R_ANTIBIOTIC, R_AB_LATE,
-    R_FLUID, R_RECHECK, R_VASO, R_CVP,
+    R_FLUID, R_RECHECK, R_VASO, R_CVP, R_CASCADE_1H,
 )
 
 # 月边界（naive UTC 帧，与 tzutil utc_day_start/end 同构的简化值）
@@ -146,14 +146,22 @@ def test_nested_window_cascade():
     assert r["bundle_3h"]["step1"] is True and r["bundle_6h"]["step2"] is True
 
 
-def test_lab_at_2h_fails_1h_only():
+def test_lab_at_2h_fails_1h_then_cascades():
+    """检验 2h 才做：1h 未完成 → 3h/6h 级联未完成（自身证据仍全过）。"""
     ev = _full_fast()
     ev["lab_time"] = T0 + timedelta(hours=2)
     r = evaluate_cg_windows(T0, ev)
     assert r["bundle_1h"]["finish"] is False
     assert R_EXAM_LATE in r["bundle_1h"]["reasons"]
-    assert r["bundle_3h"]["finish"] is True
-    assert r["bundle_6h"]["finish"] is True
+    for n in (3, 6):
+        w = r[f"bundle_{n}h"]
+        assert w["finish"] is False
+        assert w["reasons"][0] == R_CASCADE_1H
+        # 自身证据判定不受级联影响（3h 检验 2h ≤3h 仍为过）
+        assert w["step1"] is True and w["step2"] is True and w["step3"] is True
+        # 根因 = 1h 的具体原因，供界面「为啥没完成」展示
+        assert w["cascade_from"] == "1h"
+        assert w["cascade_reasons"] == [R_EXAM_LATE]
 
 
 def test_lab_at_7h_fails_all_windows():
@@ -178,11 +186,37 @@ def test_abx_missing_and_late():
     ev["abx_time"] = None
     r = evaluate_cg_windows(T0, ev)
     assert R_ANTIBIOTIC in r["bundle_1h"]["reasons"]
+    # 抗生素缺失 → 1h 未完成 → 3h/6h 级联未完成
+    assert r["bundle_3h"]["finish"] is False
+    assert r["bundle_6h"]["finish"] is False
+    assert r["bundle_3h"]["reasons"][0] == R_CASCADE_1H
     ev["abx_time"] = T0 + timedelta(hours=4)
     r = evaluate_cg_windows(T0, ev)
     assert r["bundle_1h"]["finish"] is False and R_AB_LATE in r["bundle_1h"]["reasons"]
     assert r["bundle_3h"]["finish"] is False and R_AB_LATE in r["bundle_3h"]["reasons"]
-    assert r["bundle_6h"]["finish"] is True  # 4h ≤6h
+    # 4h ≤6h：6h 自身证据全过，但 1h 未完成 → 级联未完成
+    assert r["bundle_6h"]["finish"] is False
+    assert r["bundle_6h"]["reasons"] == [R_CASCADE_1H]
+    assert r["bundle_6h"]["cascade_reasons"] == [R_AB_LATE]
+
+
+def test_cascade_keeps_own_reasons():
+    """1h 未完成且 3h 自身也未达标：级联码在前，自身原因码保留。"""
+    ev = _full_fast()
+    ev["lab_time"] = T0 + timedelta(hours=2)   # 1h 检验超窗
+    ev["fluid_time"] = None                     # 3h 液体缺失
+    r = evaluate_cg_windows(T0, ev)
+    assert r["bundle_1h"]["finish"] is False
+    w3 = r["bundle_3h"]
+    assert w3["finish"] is False
+    assert w3["reasons"][0] == R_CASCADE_1H
+    assert R_FLUID in w3["reasons"]
+    assert w3["cascade_reasons"] == [R_EXAM_LATE]
+    # 6h 自身无液体要求 → 只有级联码
+    w6 = r["bundle_6h"]
+    assert w6["finish"] is False
+    assert w6["reasons"] == [R_CASCADE_1H]
+    assert w6["cascade_reasons"] == [R_EXAM_LATE]
 
 
 def test_fluid_only_required_for_3h():

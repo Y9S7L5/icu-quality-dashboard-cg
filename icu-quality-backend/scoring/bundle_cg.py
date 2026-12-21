@@ -14,12 +14,17 @@ default 变体完全不经过本模块。
 
 T0 = 最早诊断命中时间（兜底 = 入科时间），检验/用药全部相对 T0 判窗。
 
-分子窗口（2026-12 新口径，三个窗口各自独立判定，不级联包含）:
+分子窗口（2026-12 新口径，三个窗口各自独立判定证据，不级联包含）:
   1h = ①检验 ≤1h ②抗生素 ≤1h
   3h = 检验 ≤3h ∧ 抗生素 ≤3h ∧ 复方氯化钠 ≤3h
        ∧（乳酸>2 → 3h 内血气 ≥2 次（复查血气））
   6h = 检验 ≤6h ∧ 抗生素 ≤6h ∧ 去甲肾上腺/间羟胺 ≤6h
        ∧（乳酸>4 → T0 后 6h 内 bedside param_cvp 非空）
+
+完成级联（2026-12 追加）:
+  1h finish=False → 3h/6h 强制 finish=False（即使其自身证据全过）。
+  级联窗 reasons[0] = H1_NOT_MET，另带 cascade_from="1h" /
+  cascade_reasons=1h 的具体原因码，供界面展示「为啥没完成」。
 
   - 检验：DataCenter VI_ICU_EXAM，name 含 血气|细菌培养|血培养；
     时间 = collectTime（缺则 recvTime，再缺则 authTime）；只取 T0 之后第一条，
@@ -82,6 +87,8 @@ R_FLUID = "FLUID_MISSING"
 R_RECHECK = "RECHECK_BGA_MISSING"
 R_VASO = "VASO_MISSING"
 R_CVP = "CVP_MISSING"
+# 完成级联：1h 未完成 → 3h/6h 自动未完成（界面原因码，非证据项）
+R_CASCADE_1H = "H1_NOT_MET"
 
 _BGA_RE = re.compile(CG_ORDER_KEYWORDS["blood_gas"])  # ICU血气
 _LAB_RE = re.compile("|".join(re.escape(k) for k in LAB_POOL_KEYWORDS))
@@ -193,6 +200,8 @@ def evaluate_cg_windows(t0: datetime, ev: dict) -> dict:
       - cvp_time: (T0, T0+6h] 内首条非空 CVP
 
     嵌套窗口语义：时间差 ≤1h 则 1/3/6h 窗全满足；≤3h 则 3/6h 满足。
+    完成级联：1h finish=False → 3h/6h 强制 finish=False，
+    级联窗 reasons[0]=H1_NOT_MET + cascade_reasons=1h 的具体原因码。
     """
     ev = ev or {}
     t0 = _naive_utc(t0)
@@ -296,6 +305,21 @@ def evaluate_cg_windows(t0: datetime, ev: dict) -> dict:
                 else (bg_count_3h >= 2
                       if lac3 > LACTATE_RECHECK_THRESHOLD else True)),
         }
+
+    # ---- 完成级联：1h 未完成 → 3h/6h 自动未完成 ----
+    # 界面「为啥没完成」由两段组成：reasons[0]=H1_NOT_MET（本窗口被判未完成的
+    # 直接原因），cascade_reasons=1h 的具体原因码（根因，明细判定说明里展示）。
+    # 本窗口自身证据未过的原因码保留在 reasons 里，不被级联码覆盖。
+    if result["bundle_1h"]["finish"] is False:
+        h1_reasons = list(result["bundle_1h"]["reasons"])
+        for n in (3, 6):
+            w = result[f"bundle_{n}h"]
+            w["finish"] = False
+            w["reasons"] = ([R_CASCADE_1H]
+                            + [r for r in w["reasons"] if r != R_CASCADE_1H])
+            w["cascade_from"] = "1h"
+            w["cascade_reasons"] = h1_reasons
+
     return result
 
 

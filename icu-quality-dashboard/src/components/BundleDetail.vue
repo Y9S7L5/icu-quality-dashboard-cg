@@ -386,6 +386,9 @@
           <span class="result-label">→ Bundle 完成</span>
           <StatusBadge :value="data.finish" />
           <span class="result-path" v-if="data.finish">完成路径: {{ data.finish_path || '—' }}</span>
+          <span class="result-path cascade" v-else-if="data.cascade_from">
+            因 {{ data.cascade_from }} 未完成，本窗口级联判为未完成
+          </span>
         </div>
       </div>
     </template>
@@ -395,6 +398,14 @@
       <div class="card-title">ℹ️ 判定说明</div>
       <div class="reason-list">
         <div class="reason-item" v-for="code in reasonCodes" :key="code">
+          <span class="reason-code">{{ code }}</span>
+          <span class="reason-text">{{ REASON_MAP[code] || code }}</span>
+        </div>
+      </div>
+      <!-- 级联根因：本窗口因 1h 未完成被判未完成时，列出 1h 的具体原因 -->
+      <div class="reason-list cascade-list" v-if="cascadeCauses.length">
+        <div class="cascade-head">↳ 1h 未完成的原因（本窗口级联判为未完成的根因）</div>
+        <div class="reason-item" v-for="code in cascadeCauses" :key="'c-' + code">
           <span class="reason-code">{{ code }}</span>
           <span class="reason-text">{{ REASON_MAP[code] || code }}</span>
         </div>
@@ -510,6 +521,9 @@ const reasonCodes = computed(() => {
   if (d.reason_codes && d.reason_codes.length) return d.reason_codes
   return d.reason ? [d.reason] : []
 })
+
+// 级联根因：1h 未完成导致本窗口被判未完成时，1h 的具体原因码
+const cascadeCauses = computed(() => props.data.cascade_reasons || [])
 
 // 候选引擎状态映射
 const CANDIDATE_STATUS_MAP = {
@@ -772,6 +786,9 @@ function lacRowClass(lac) {
 /* Reason */
 .reason-list { display: flex; flex-direction: column; gap: 8px; }
 .reason-item { display: flex; align-items: center; gap: 12px; }
+.cascade-list { margin-top: 8px; padding-top: 8px; border-top: 1px dashed var(--border, rgba(128,128,128,.35)); }
+.cascade-head { color: var(--text-sub); font-size: 0.85em; margin-bottom: 6px; }
+.result-path.cascade { color: var(--warn, #e6a23c); }
 .reason-code { background: var(--bg-subtle); color: var(--text-sub); padding: 2px 8px; border-radius: 4px; font-family: monospace; font-size: 0.85em; }
 .reason-text { color: var(--text-body); font-size: 0.9em; }
 

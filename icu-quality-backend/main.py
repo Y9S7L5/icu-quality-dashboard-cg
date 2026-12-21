@@ -245,7 +245,11 @@ def _cache_clear():
 
 DETAIL_CACHE_COLLECTION = "icu_indicator_detail_cache"
 # 缓存版本号：修改口径时 +1，旧条目自然失效
-CACHE_VERSION = 49  # v49: ICU-18/ICU-19 分母改「同期在科 census 口径」（2026-12，人次）——
+CACHE_VERSION = 50  # v50: ICU-05 bundle 完成级联——1h 未完成 → 3h/6h 自动未完成
+                    #      （bundle_cg.evaluate_cg_windows），级联窗 reasons 增
+                    #      H1_NOT_MET + cascade_reasons 根因，3h/6h 分子下降；
+                    #      明细「结论/判定说明/原因分布」随之变化，旧明细作废
+                    # v49: ICU-18/ICU-19 分母改「同期在科 census 口径」（2026-12，人次）——
                     #      分母队列 = 入科<=期末 且 (出科>=期初 or 未出科)，与
                     #      ICU-04/07/09/10/11 同队列，一次入科计一人次；
                     #      ICU-18 再交 ICD 急性脑损伤清单命中；ICU-19 再保留
@@ -1664,6 +1668,9 @@ def query_detail(code: str, period: str, part: str, icu_unit: str = "all", end_d
                 "step2": v3.get("step2"),
                 "step3": v3.get("step3"),
                 "finish_path": v3.get("finish_path", ""),
+                # 完成级联（cg）：1h 未完成 → 本窗口级联未完成；根因码在 cascade_reasons
+                "cascade_from": v3.get("cascade_from"),
+                "cascade_reasons": v3.get("cascade_reasons") or [],
                 "has_lactate_recheck": v3.get("has_lactate_recheck"),
                 "is_septic_shock": v3.get("is_septic_shock"),
                 "a1": v3.get("a1"), "b3": v3.get("b3"),
